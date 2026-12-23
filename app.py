@@ -1,3 +1,4 @@
+
 import streamlit as st
 import cv2
 import requests
@@ -12,7 +13,7 @@ from streamlit_webrtc import webrtc_streamer, VideoProcessorBase
 WORKSPACE = "inventory-5wcwr"
 
 WORKFLOW_ID = (
-    "product-detector-nerm5-5-rfdetr-small-t1-"
+    "product-detector-nerm5-rfdetr-small-t1-"
     "vproduct-detector-nerm5-5-rfdetr-small-t1-logic"
 )
 
@@ -167,7 +168,9 @@ if api_key:
         key="smartcount-camera",
         video_processor_factory=lambda: SmartCountProcessor(api_key),
         media_stream_constraints={
-            "video": True,
+            "video": {
+                "facingMode": "environment"
+            },
             "audio": False
         },
         async_processing=True
