@@ -4,7 +4,10 @@ import cv2
 import requests
 import base64
 import time
+import numpy as np
+
 from streamlit_webrtc import webrtc_streamer, VideoProcessorBase
+
 
 # -----------------------------
 # SMARTCOUNT AI CONFIGURATION
@@ -26,38 +29,175 @@ CONFIDENCE_THRESHOLD = 0.50
 
 
 # -----------------------------
-# EXTRACT PREDICTIONS
+# ROBOFLOW DETECTION FUNCTION
 # -----------------------------
 
-def extract_predictions(data):
+def detect_bottles(image, api_key):
 
-    if isinstance(data, dict):
+    success, buffer = cv2.imencode(".jpg", image)
 
-        predictions = data.get("predictions")
+    if not success:
+        raise ValueError("Could not encode image.")
 
-        if isinstance(predictions, list):
-            return predictions
+    image_base64 = base64.b64encode(
+        buffer.tobytes()
+    ).decode("utf-8")
 
-        if isinstance(predictions, dict):
-            found = extract_predictions(predictions)
-            if found is not None:
-                return found
+    payload = {
+        "api_key": api_key,
+        "inputs": {
+            "image": {
+                "type": "base64",
+                "value": image_base64
+            }
+        }
+    }
 
-        for value in data.values():
-            found = extract_predictions(value)
+    # Same authentication method as working roboflow_test.py
+    response = requests.post(
+        API_URL,
+        json=payload,
+        timeout=120
+    )
 
-            if found is not None:
-                return found
+    response.raise_for_status()
 
-    elif isinstance(data, list):
+    result = response.json()
 
-        for item in data:
-            found = extract_predictions(item)
+    predictions = (
+        result["outputs"][0]
+        ["predictions"]["predictions"]
+    )
 
-            if found is not None:
-                return found
+    return predictions
 
-    return None
+
+# -----------------------------
+# DRAW DETECTIONS
+# -----------------------------
+
+def draw_detections(image, predictions):
+
+    image = image.copy()
+
+    image_height, image_width = image.shape[:2]
+
+    total = 0
+
+    for item in predictions:
+
+        confidence = item.get("confidence", 0)
+
+        if confidence < CONFIDENCE_THRESHOLD:
+            continue
+
+        x = item["x"]
+        y = item["y"]
+        w = item["width"]
+        h = item["height"]
+
+        x1 = max(0, int(x - w / 2))
+        y1 = max(0, int(y - h / 2))
+
+        x2 = min(image_width - 1, int(x + w / 2))
+        y2 = min(image_height - 1, int(y + h / 2))
+
+        cv2.rectangle(
+            image,
+            (x1, y1),
+            (x2, y2),
+            (0, 255, 0),
+            2
+        )
+
+        cv2.putText(
+            image,
+            f"Full bottle {confidence:.2f}",
+            (x1, max(y1 - 10, 20)),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.6,
+            (0, 255, 0),
+            2
+        )
+
+        total += 1
+
+    cv2.putText(
+        image,
+        f"Total Bottles: {total}",
+        (20, 40),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        1,
+        (0, 255, 255),
+        2
+    )
+
+    return image, total
+
+
+# -----------------------------
+# LIVE CAMERA PROCESSOR
+# -----------------------------
+
+class SmartCountProcessor(VideoProcessorBase):
+
+    def __init__(self, key):
+
+        self.api_key = key
+        self.last_inference = 0
+        self.predictions = []
+        self.status = "Waiting for detection..."
+
+    def recv(self, frame):
+
+        image = frame.to_ndarray(format="bgr24")
+
+        current_time = time.monotonic()
+
+        if current_time - self.last_inference >= 1:
+
+            self.last_inference = current_time
+
+            try:
+
+                self.predictions = detect_bottles(
+                    image,
+                    self.api_key
+                )
+
+                self.status = (
+                    f"Roboflow OK: {len(self.predictions)} predictions"
+                )
+
+            except Exception as error:
+
+                self.predictions = []
+
+                self.status = (
+                    f"API ERROR: {str(error)[:60]}"
+                )
+
+                print("Detection error:", error)
+
+        image, total = draw_detections(
+            image,
+            self.predictions
+        )
+
+        cv2.putText(
+            image,
+            self.status[:75],
+            (15, 90),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.45,
+            (255, 255, 255),
+            1
+        )
+
+        return frame.from_ndarray(
+            image,
+            format="bgr24"
+        )
 
 
 # -----------------------------
@@ -71,229 +211,152 @@ st.set_page_config(
 )
 
 st.title("📦 SmartCount AI")
-st.write("Real-time AI product detection and counting")
+
+st.write(
+    "Real-time AI product detection and counting"
+)
 
 api_key = st.sidebar.text_input(
     "Roboflow API Key",
-    type="password",
-    help="Enter your private Roboflow API key."
+    type="password"
 )
 
-st.info(
-    "Enter your Roboflow API key in the sidebar, "
-    "then start the camera."
+st.sidebar.info(
+    "Enter your private Roboflow API key."
 )
 
 
 # -----------------------------
-# LIVE CAMERA DETECTION
+# INPUT SELECTION
 # -----------------------------
 
-class SmartCountProcessor(VideoProcessorBase):
-
-    def __init__(self, key):
-
-        self.api_key = key
-        self.last_inference = 0
-        self.predictions = []
-        self.status = "Waiting for camera..."
-        self.status_color = (0, 255, 255)
-
-    def recv(self, frame):
-
-        image = frame.to_ndarray(format="bgr24")
-
-        current_time = time.monotonic()
-
-        # Send a frame to Roboflow once per second
-        if current_time - self.last_inference >= 1:
-
-            self.last_inference = current_time
-
-            try:
-
-                _, buffer = cv2.imencode(".jpg", image)
-
-                image_base64 = base64.b64encode(
-                    buffer
-                ).decode("utf-8")
-
-                payload = {
-                    "api_key": self.api_key,
-                    "inputs": {
-                        "image": {
-                            "type": "base64",
-                            "value": image_base64
-                        }
-                    }
-                }
-
-                response = requests.post(
-                    API_URL,
-                    json=payload,
-                    headers={
-                        "Authorization": f"Bearer {self.api_key}",
-                        "Content-Type": "application/json"
-                    },
-                    timeout=30
-                )
-
-                response.raise_for_status()
-
-                result = response.json()
-
-                predictions = extract_predictions(result)
-
-                if predictions is None:
-
-                    self.predictions = []
-                    self.status = (
-                        "API OK - Prediction field not found"
-                    )
-                    self.status_color = (0, 165, 255)
-
-                    print(
-                        "Roboflow response structure:",
-                        str(result)[:1500]
-                    )
-
-                else:
-
-                    self.predictions = predictions
-
-                    self.status = (
-                        f"API OK - {len(predictions)} "
-                        "raw predictions"
-                    )
-
-                    self.status_color = (0, 255, 0)
-
-                    print(
-                        "Roboflow predictions:",
-                        len(predictions)
-                    )
-
-            except Exception as error:
-
-                self.predictions = []
-
-                self.status = (
-                    f"API ERROR: {str(error)[:65]}"
-                )
-
-                self.status_color = (0, 0, 255)
-
-                print("Detection error:", error)
-
-        # -----------------------------
-        # DRAW DETECTION BOXES
-        # -----------------------------
-
-        total = 0
-
-        for prediction in self.predictions:
-
-            if not isinstance(prediction, dict):
-                continue
-
-            confidence = prediction.get("confidence", 0)
-
-            if confidence < CONFIDENCE_THRESHOLD:
-                continue
-
-            required_values = [
-                "x", "y", "width", "height"
-            ]
-
-            if not all(
-                key in prediction
-                for key in required_values
-            ):
-                continue
-
-            total += 1
-
-            x = int(prediction["x"])
-            y = int(prediction["y"])
-            w = int(prediction["width"])
-            h = int(prediction["height"])
-
-            x1 = int(x - w / 2)
-            y1 = int(y - h / 2)
-            x2 = int(x + w / 2)
-            y2 = int(y + h / 2)
-
-            cv2.rectangle(
-                image,
-                (x1, y1),
-                (x2, y2),
-                (0, 255, 0),
-                2
-            )
-
-            label = f"Full bottle {confidence:.2f}"
-
-            cv2.putText(
-                image,
-                label,
-                (x1, max(y1 - 10, 20)),
-                cv2.FONT_HERSHEY_SIMPLEX,
-                0.6,
-                (0, 255, 0),
-                2
-            )
-
-        # -----------------------------
-        # DISPLAY STATUS AND COUNT
-        # -----------------------------
-
-        cv2.putText(
-            image,
-            self.status[:75],
-            (15, 30),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            0.55,
-            self.status_color,
-            2
-        )
-
-        cv2.putText(
-            image,
-            f"Total Products: {total}",
-            (15, 65),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            0.9,
-            (0, 255, 255),
-            2
-        )
-
-        return frame.from_ndarray(
-            image,
-            format="bgr24"
-        )
+input_mode = st.radio(
+    "Choose detection method",
+    ["Live Camera", "Upload Photo"],
+    horizontal=True
+)
 
 
 # -----------------------------
-# START CAMERA
+# LIVE CAMERA
 # -----------------------------
 
 if api_key:
 
-    webrtc_streamer(
-        key="smartcount-camera",
-        video_processor_factory=lambda: SmartCountProcessor(api_key),
-        media_stream_constraints={
-            "video": {
-                "facingMode": "environment"
+    if input_mode == "Live Camera":
+
+        camera_choice = st.radio(
+            "Select Camera",
+            ["Back Camera", "Front Camera"],
+            horizontal=True
+        )
+
+        if camera_choice == "Back Camera":
+            facing_mode = "environment"
+        else:
+            facing_mode = "user"
+
+        st.info(
+            "Point your camera at the bottles. "
+            "Detection happens automatically."
+        )
+
+        webrtc_streamer(
+            key=f"smartcount-{camera_choice}",
+            video_processor_factory=lambda: SmartCountProcessor(
+                api_key
+            ),
+            media_stream_constraints={
+                "video": {
+                    "facingMode": facing_mode
+                },
+                "audio": False
             },
-            "audio": False
-        },
-        async_processing=True
-    )
+            async_processing=True
+        )
+
+
+    # -----------------------------
+    # UPLOAD PHOTO
+    # -----------------------------
+
+    elif input_mode == "Upload Photo":
+
+        uploaded_file = st.file_uploader(
+            "Choose a bottle image from your gallery",
+            type=["jpg", "jpeg", "png"]
+        )
+
+        if uploaded_file is not None:
+
+            file_bytes = np.frombuffer(
+                uploaded_file.getvalue(),
+                np.uint8
+            )
+
+            image = cv2.imdecode(
+                file_bytes,
+                cv2.IMREAD_COLOR
+            )
+
+            if image is None:
+
+                st.error("Unable to read this image.")
+
+            else:
+
+                st.image(
+                    cv2.cvtColor(
+                        image,
+                        cv2.COLOR_BGR2RGB
+                    ),
+                    caption="Uploaded Image",
+                    use_container_width=True
+                )
+
+                if st.button(
+                    "Detect and Count Bottles",
+                    type="primary"
+                ):
+
+                    with st.spinner(
+                        "SmartCount AI is detecting bottles..."
+                    ):
+
+                        try:
+
+                            predictions = detect_bottles(
+                                image,
+                                api_key
+                            )
+
+                            result_image, total = draw_detections(
+                                image,
+                                predictions
+                            )
+
+                            st.success(
+                                f"Total Bottles Detected: {total}"
+                            )
+
+                            st.image(
+                                cv2.cvtColor(
+                                    result_image,
+                                    cv2.COLOR_BGR2RGB
+                                ),
+                                caption="Detection Result",
+                                use_container_width=True
+                            )
+
+                        except Exception as error:
+
+                            st.error(
+                                f"Detection failed: {error}"
+                            )
 
 else:
 
     st.warning(
         "Please enter your Roboflow API key "
-        "to start detection."
+        "in the sidebar to start detection."
     )
