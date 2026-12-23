@@ -237,329 +237,52 @@ def detect_bottles(image, api_key, tiled=False):
 # -----------------------------
 
 def draw_detections(image, predictions):
+    output = image.copy()
 
-    image = image.copy()
+    for pred in predictions:
+        confidence = pred.get("confidence", 0)
 
-    image_height, image_width = image.shape[:2]
-
-    total = 0
-
-    for item in predictions:
-
-        confidence = item.get("confidence", 0)
-
-        if confidence < CONFIDENCE_THRESHOLD:
+        if confidence < 0.30:
             continue
 
-        x = item["x"]
-        y = item["y"]
-        w = item["width"]
-        h = item["height"]
+        x = int(pred["x"])
+        y = int(pred["y"])
+        w = int(pred["width"])
+        h = int(pred["height"])
 
-        x1 = max(0, int(x - w / 2))
-        y1 = max(0, int(y - h / 2))
+        x1 = int(x - w / 2)
+        y1 = int(y - h / 2)
+        x2 = int(x + w / 2)
+        y2 = int(y + h / 2)
 
-        x2 = min(image_width - 1, int(x + w / 2))
-        y2 = min(image_height - 1, int(y + h / 2))
-
-        # Thin green bounding box
+        # Bright, thick green bounding box
         cv2.rectangle(
-            image,
+            output,
             (x1, y1),
             (x2, y2),
             (0, 255, 0),
-            1
+            3
         )
 
-        # Smaller confidence label
-        cv2.putText(
-            image,
-            f"Bottle {confidence:.2f}",
-            (x1, max(y1 - 5, 15)),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            0.40,
+        # High-contrast confidence label
+        label = f"Bottle {confidence:.2f}"
+
+        cv2.rectangle(
+            output,
+            (x1, max(0, y1 - 30)),
+            (x1 + 150, y1),
             (0, 255, 0),
-            1
-        )
-
-        total += 1
-
-    # Total count overlay
-    cv2.putText(
-        image,
-        f"Total Bottles: {total}",
-        (15, 35),
-        cv2.FONT_HERSHEY_SIMPLEX,
-        0.75,
-        (0, 255, 255),
-        2
-    )
-
-    return image, total
-
-
-# -----------------------------
-# LIVE CAMERA PROCESSOR
-# -----------------------------
-
-class SmartCountProcessor(VideoProcessorBase):
-
-    def __init__(self, key):
-
-        self.api_key = key
-
-        self.last_inference = 0
-
-        self.predictions = []
-
-        self.status = "Waiting for detection..."
-
-        self.lock = threading.Lock()
-
-    def recv(self, frame):
-
-        image = frame.to_ndarray(
-            format="bgr24"
-        )
-
-        current_time = time.monotonic()
-
-        if (
-            current_time - self.last_inference
-            >= INFERENCE_INTERVAL
-        ):
-
-            self.last_inference = current_time
-
-            try:
-
-                new_predictions = detect_bottles(
-                    image,
-                    self.api_key,
-                    tiled=False
-                )
-
-                with self.lock:
-
-                    self.predictions = new_predictions
-
-                    self.status = (
-                        "Detection active | "
-                        f"Raw predictions: {len(new_predictions)}"
-                    )
-
-            except Exception as error:
-
-                # Retain previous successful detections
-                with self.lock:
-
-                    self.status = (
-                        f"API ERROR: {str(error)[:55]}"
-                    )
-
-                print(
-                    "Detection error:",
-                    error
-                )
-
-        with self.lock:
-
-            current_predictions = list(
-                self.predictions
-            )
-
-            current_status = self.status
-
-        result_image, total = draw_detections(
-            image,
-            current_predictions
+            -1
         )
 
         cv2.putText(
-            result_image,
-            current_status[:75],
-            (15, 65),
+            output,
+            label,
+            (x1 + 4, y1 - 8),
             cv2.FONT_HERSHEY_SIMPLEX,
-            0.40,
-            (255, 255, 255),
-            1
+            0.6,
+            (0, 0, 0),
+            2
         )
 
-        return frame.from_ndarray(
-            result_image,
-            format="bgr24"
-        )
-
-
-# -----------------------------
-# APPLICATION TITLE
-# -----------------------------
-
-st.title("📦 SmartCount AI")
-
-st.write(
-    "Real-time AI product detection and counting"
-)
-
-
-# -----------------------------
-# API KEY CHECK
-# -----------------------------
-
-if not API_KEY:
-
-    st.error(
-        "Roboflow API key is missing. "
-        "Please configure ROBOFLOW_API_KEY "
-        "in Streamlit Cloud Secrets."
-    )
-
-    st.stop()
-
-
-# -----------------------------
-# INPUT SELECTION
-# -----------------------------
-
-input_mode = st.radio(
-    "Choose detection method",
-    ["Live Camera", "Upload Photo"],
-    horizontal=True
-)
-
-
-# -----------------------------
-# LIVE CAMERA
-# -----------------------------
-
-if input_mode == "Live Camera":
-
-    camera_choice = st.radio(
-        "Select Camera",
-        ["Back Camera", "Front Camera"],
-        horizontal=True
-    )
-
-    if camera_choice == "Back Camera":
-
-        facing_mode = "environment"
-
-    else:
-
-        facing_mode = "user"
-
-    st.info(
-        "Allow camera permission. "
-        "Point your camera at the bottles "
-        "for automatic detection."
-    )
-
-    webrtc_streamer(
-
-        key=f"smartcount-{camera_choice}",
-
-        video_processor_factory=lambda: SmartCountProcessor(
-            API_KEY
-        ),
-
-        media_stream_constraints={
-            "video": {
-                "facingMode": facing_mode
-            },
-            "audio": False
-        },
-
-        rtc_configuration={
-            "iceServers": [
-                {
-                    "urls": [
-                        "stun:stun.l.google.com:19302"
-                    ]
-                }
-            ]
-        },
-
-        async_processing=True
-    )
-
-
-# -----------------------------
-# UPLOAD PHOTO
-# -----------------------------
-
-elif input_mode == "Upload Photo":
-
-    uploaded_file = st.file_uploader(
-        "Choose a bottle image from your gallery",
-        type=["jpg", "jpeg", "png"]
-    )
-
-    if uploaded_file is not None:
-
-        file_bytes = np.frombuffer(
-            uploaded_file.getvalue(),
-            np.uint8
-        )
-
-        image = cv2.imdecode(
-            file_bytes,
-            cv2.IMREAD_COLOR
-        )
-
-        if image is None:
-
-            st.error(
-                "Unable to read this image."
-            )
-
-        else:
-
-            st.image(
-                cv2.cvtColor(
-                    image,
-                    cv2.COLOR_BGR2RGB
-                ),
-                caption="Uploaded Image",
-                use_container_width=True
-            )
-
-            if st.button(
-                "Detect and Count Bottles",
-                type="primary"
-            ):
-
-                with st.spinner(
-                    "SmartCount AI is detecting bottles in four sections..."
-                ):
-
-                    try:
-
-                        predictions = detect_bottles(
-                            image,
-                            API_KEY,
-                            tiled=True
-                        )
-
-                        result_image, total = draw_detections(
-                            image,
-                            predictions
-                        )
-
-                        st.success(
-                            f"Total Bottles Detected: {total}"
-                        )
-
-                        st.image(
-                            cv2.cvtColor(
-                                result_image,
-                                cv2.COLOR_BGR2RGB
-                            ),
-                            caption="Detection Result",
-                            use_container_width=True
-                        )
-
-                    except Exception as error:
-
-                        st.error(
-                            f"Detection failed: {error}"
-                        )
+    return output
