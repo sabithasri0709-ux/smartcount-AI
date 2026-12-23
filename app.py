@@ -1,4 +1,6 @@
+
 import streamlit as st
+import streamlit.components.v1 as components
 import cv2
 import requests
 import base64
@@ -10,15 +12,23 @@ import numpy as np
 from streamlit_webrtc import webrtc_streamer, VideoProcessorBase
 
 
-# ==========================================
+# ==================================================
 # 1. PAGE CONFIGURATION
-# ==========================================
+# ==================================================
 
 st.set_page_config(
     page_title="SmartCount AI",
     page_icon="📦",
     layout="wide"
 )
+
+st.title("📦 SmartCount AI")
+st.caption("AI-powered full bottle and container counting")
+
+
+# ==================================================
+# 2. ROBOFLOW CONFIGURATION
+# ==================================================
 
 WORKSPACE = "inventory-5wcwr"
 
@@ -32,29 +42,26 @@ API_URL = (
     f"{WORKSPACE}/workflows/{WORKFLOW_ID}"
 )
 
-CONFIDENCE_THRESHOLD = 0.60
-NMS_IOU_THRESHOLD = 0.45
-INFERENCE_INTERVAL = 2.0
+# Starting point from our earlier successful tests.
+CONFIDENCE_THRESHOLD = 0.25
 
+# Live inference interval
+LIVE_INTERVAL = 2.0
 
-# ==========================================
-# 2. API KEY
-# ==========================================
 
 try:
     API_KEY = st.secrets["ROBOFLOW_API_KEY"].strip()
 
 except Exception:
     st.error(
-        "Roboflow API key not found. "
-        "Please check Streamlit Secrets."
+        "ROBOFLOW_API_KEY is missing from Streamlit Secrets."
     )
     st.stop()
 
 
-# ==========================================
+# ==================================================
 # 3. IMAGE ENCODING
-# ==========================================
+# ==================================================
 
 def encode_image(image):
 
@@ -65,18 +72,18 @@ def encode_image(image):
     )
 
     if not success:
-        raise ValueError("Image encoding failed.")
+        raise ValueError("Unable to encode image.")
 
     return base64.b64encode(
         buffer
     ).decode("utf-8")
 
 
-# ==========================================
-# 4. ROBOFLOW API
-# ==========================================
+# ==================================================
+# 4. ROBOFLOW DETECTION
+# ==================================================
 
-def run_inference(image):
+def detect_bottles(image):
 
     image_base64 = encode_image(image)
 
@@ -93,7 +100,7 @@ def run_inference(image):
     response = requests.post(
         API_URL,
         json=payload,
-        timeout=60
+        timeout=(10, 60)
     )
 
     response.raise_for_status()
@@ -108,22 +115,15 @@ def run_inference(image):
 
     except (KeyError, IndexError, TypeError):
         raise ValueError(
-            "Roboflow returned an unexpected response."
+            "Unexpected Roboflow response format."
         )
-
-    return predictions
-
-
-# ==========================================
-# 5. CONVERT PREDICTIONS INTO BOXES
-# ==========================================
-
-def get_valid_predictions(predictions, image):
 
     height, width = image.shape[:2]
 
-    boxes = []
-    scores = []
+    final_predictions = []
+
+    # Use the model's predictions directly.
+    # No additional NMS or tile merging.
 
     for prediction in predictions:
 
@@ -146,6 +146,8 @@ def get_valid_predictions(predictions, image):
         x2 = int(center_x + box_width / 2)
         y2 = int(center_y + box_height / 2)
 
+        # Keep boxes inside the image.
+
         x1 = max(0, min(x1, width - 1))
         y1 = max(0, min(y1, height - 1))
 
@@ -155,78 +157,20 @@ def get_valid_predictions(predictions, image):
         if x2 <= x1 or y2 <= y1:
             continue
 
-        boxes.append([
-            x1,
-            y1,
-            x2 - x1,
-            y2 - y1
-        ])
-
-        scores.append(confidence)
-
-    return boxes, scores
-
-
-# ==========================================
-# 6. REMOVE DUPLICATE BOXES
-# ==========================================
-
-def apply_nms(boxes, scores):
-
-    if not boxes:
-        return []
-
-    indices = cv2.dnn.NMSBoxes(
-        boxes,
-        scores,
-        CONFIDENCE_THRESHOLD,
-        NMS_IOU_THRESHOLD
-    )
-
-    if len(indices) == 0:
-        return []
-
-    return np.array(indices).flatten().tolist()
-
-
-# ==========================================
-# 7. DETECT BOTTLES
-# ==========================================
-
-def detect_bottles(image):
-
-    predictions = run_inference(image)
-
-    boxes, scores = get_valid_predictions(
-        predictions,
-        image
-    )
-
-    selected_indices = apply_nms(
-        boxes,
-        scores
-    )
-
-    final_predictions = []
-
-    for index in selected_indices:
-
-        x, y, width, height = boxes[index]
-
         final_predictions.append({
-            "x1": x,
-            "y1": y,
-            "x2": x + width,
-            "y2": y + height,
-            "confidence": scores[index]
+            "x1": x1,
+            "y1": y1,
+            "x2": x2,
+            "y2": y2,
+            "confidence": confidence
         })
 
     return final_predictions
 
 
-# ==========================================
-# 8. DRAW RESULTS
-# ==========================================
+# ==================================================
+# 5. DRAW BOUNDING BOXES
+# ==================================================
 
 def draw_detections(image, predictions):
 
@@ -250,11 +194,9 @@ def draw_detections(image, predictions):
             1
         )
 
-        label = f"{confidence * 100:.0f}%"
-
         cv2.putText(
             output,
-            label,
+            f"{confidence:.2f}",
             (x1, max(15, y1 - 5)),
             cv2.FONT_HERSHEY_SIMPLEX,
             0.4,
@@ -267,7 +209,7 @@ def draw_detections(image, predictions):
     cv2.rectangle(
         output,
         (10, 10),
-        (250, 55),
+        (270, 58),
         (20, 35, 25),
         -1
     )
@@ -275,9 +217,9 @@ def draw_detections(image, predictions):
     cv2.putText(
         output,
         f"Total Bottles: {total}",
-        (20, 40),
+        (20, 42),
         cv2.FONT_HERSHEY_SIMPLEX,
-        0.8,
+        0.85,
         (255, 255, 255),
         2
     )
@@ -285,9 +227,9 @@ def draw_detections(image, predictions):
     return output
 
 
-# ==========================================
-# 9. LIVE CAMERA PROCESSOR
-# ==========================================
+# ==================================================
+# 6. LIVE CAMERA PROCESSOR
+# ==================================================
 
 class SmartCountProcessor(VideoProcessorBase):
 
@@ -295,13 +237,73 @@ class SmartCountProcessor(VideoProcessorBase):
 
         self.lock = threading.Lock()
 
-        self.last_inference_time = 0
+        self.latest_frame = None
 
         self.predictions = []
 
-        self.status = "Waiting for camera..."
+        self.status = "Waiting for camera"
 
         self.error_message = ""
+
+        self.last_inference_time = 0
+
+        self.running = True
+
+        # Run Roboflow requests separately from video frames.
+        self.worker = threading.Thread(
+            target=self.inference_worker,
+            daemon=True
+        )
+
+        self.worker.start()
+
+    def inference_worker(self):
+
+        while self.running:
+
+            current_time = time.time()
+
+            if (
+                current_time - self.last_inference_time
+                >= LIVE_INTERVAL
+            ):
+
+                with self.lock:
+
+                    if self.latest_frame is None:
+                        frame_to_process = None
+                    else:
+                        frame_to_process = (
+                            self.latest_frame.copy()
+                        )
+
+                if frame_to_process is not None:
+
+                    self.last_inference_time = current_time
+
+                    try:
+
+                        new_predictions = detect_bottles(
+                            frame_to_process
+                        )
+
+                        with self.lock:
+
+                            self.predictions = new_predictions
+
+                            self.status = "Detection active"
+
+                            self.error_message = ""
+
+                    except Exception as error:
+
+                        with self.lock:
+
+                            self.status = "Detection error"
+
+                            self.error_message = str(error)
+
+            time.sleep(0.1)
 
     def recv(self, frame):
 
@@ -309,62 +311,47 @@ class SmartCountProcessor(VideoProcessorBase):
             format="bgr24"
         )
 
-        current_time = time.time()
-
-        if (
-            current_time - self.last_inference_time
-            >= INFERENCE_INTERVAL
-        ):
-
-            self.last_inference_time = current_time
-
-            try:
-
-                new_predictions = detect_bottles(
-                    image
-                )
-
-                with self.lock:
-
-                    self.predictions = new_predictions
-
-                    self.status = "Detection active"
-
-                    self.error_message = ""
-
-            except Exception as error:
-
-                with self.lock:
-
-                    self.status = "Detection failed"
-
-                    self.error_message = str(error)
-
         with self.lock:
 
-            current_predictions = list(
+            self.latest_frame = image.copy()
+
+            predictions = list(
                 self.predictions
             )
 
-            current_status = self.status
+            status = self.status
 
-            current_error = self.error_message
+            error_message = self.error_message
 
         output = draw_detections(
             image,
-            current_predictions
+            predictions
         )
 
-        if current_status != "Detection active":
+        # Show camera and inference status.
+
+        cv2.putText(
+            output,
+            status,
+            (15, 85),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.6,
+            (0, 200, 255),
+            2
+        )
+
+        if error_message:
+
+            short_error = error_message[:90]
 
             cv2.putText(
                 output,
-                current_status,
-                (15, 85),
+                short_error,
+                (15, 115),
                 cv2.FONT_HERSHEY_SIMPLEX,
-                0.6,
-                (0, 165, 255),
-                2
+                0.4,
+                (0, 0, 255),
+                1
             )
 
         return av.VideoFrame.from_ndarray(
@@ -372,23 +359,14 @@ class SmartCountProcessor(VideoProcessorBase):
             format="bgr24"
         )
 
+    def on_ended(self):
 
-# ==========================================
-# 10. APP HEADER
-# ==========================================
-
-st.title("📦 SmartCount AI")
-
-st.caption(
-    "AI-powered full bottle and container counting"
-)
-
-st.divider()
+        self.running = False
 
 
-# ==========================================
-# 11. TABS
-# ==========================================
+# ==================================================
+# 7. TABS
+# ==================================================
 
 upload_tab, camera_tab = st.tabs([
     "📁 Upload Image",
@@ -396,9 +374,9 @@ upload_tab, camera_tab = st.tabs([
 ])
 
 
-# ==========================================
-# 12. UPLOAD IMAGE
-# ==========================================
+# ==================================================
+# 8. IMAGE UPLOAD
+# ==================================================
 
 with upload_tab:
 
@@ -424,7 +402,7 @@ with upload_tab:
 
         if image is None:
 
-            st.error("Unable to open this image.")
+            st.error("Unable to read this image.")
 
         else:
 
@@ -444,13 +422,10 @@ with upload_tab:
             ):
 
                 with st.spinner(
-                    "Counting bottles..."
+                    "SmartCount AI is detecting bottles..."
                 ):
 
                     try:
-
-                        # One full-image request.
-                        # No four-tile processing.
 
                         predictions = detect_bottles(
                             image
@@ -488,9 +463,9 @@ with upload_tab:
                         )
 
 
-# ==========================================
-# 13. LIVE CAMERA
-# ==========================================
+# ==================================================
+# 9. LIVE CAMERA
+# ==================================================
 
 with camera_tab:
 
@@ -498,10 +473,7 @@ with camera_tab:
 
     camera_choice = st.radio(
         "Select Camera",
-        [
-            "Back Camera",
-            "Front Camera"
-        ],
+        ["Back Camera", "Front Camera"],
         horizontal=True,
         key="camera_choice"
     )
@@ -513,12 +485,13 @@ with camera_tab:
     )
 
     st.info(
-        "Tap START and allow camera permission "
-        "in your browser."
+        "Tap START to begin live counting. "
+        "Allow camera permission when requested."
     )
 
     webrtc_streamer(
         key=f"smartcount-{facing_mode}",
+
         video_processor_factory=SmartCountProcessor,
 
         media_stream_constraints={
@@ -544,9 +517,9 @@ with camera_tab:
     )
 
 
-# ==========================================
-# 14. FOOTER
-# ==========================================
+# ==================================================
+# 10. FOOTER
+# ==================================================
 
 st.divider()
 
