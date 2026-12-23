@@ -1,4 +1,3 @@
-
 import streamlit as st
 import cv2
 import requests
@@ -12,7 +11,7 @@ from streamlit_webrtc import webrtc_streamer, VideoProcessorBase
 
 
 # ==========================================
-# 1. APP CONFIGURATION
+# 1. PAGE CONFIGURATION
 # ==========================================
 
 st.set_page_config(
@@ -33,20 +32,22 @@ API_URL = (
     f"{WORKSPACE}/workflows/{WORKFLOW_ID}"
 )
 
-CONFIDENCE_THRESHOLD = 0.50
-INFERENCE_INTERVAL = 1.0
+CONFIDENCE_THRESHOLD = 0.60
+NMS_IOU_THRESHOLD = 0.45
+INFERENCE_INTERVAL = 2.0
 
 
 # ==========================================
-# 2. GET API KEY FROM STREAMLIT SECRETS
+# 2. API KEY
 # ==========================================
 
 try:
     API_KEY = st.secrets["ROBOFLOW_API_KEY"].strip()
+
 except Exception:
     st.error(
-        "Roboflow API key is missing. "
-        "Add ROBOFLOW_API_KEY in Streamlit Secrets."
+        "Roboflow API key not found. "
+        "Please check Streamlit Secrets."
     )
     st.stop()
 
@@ -64,7 +65,7 @@ def encode_image(image):
     )
 
     if not success:
-        raise ValueError("Could not encode image.")
+        raise ValueError("Image encoding failed.")
 
     return base64.b64encode(
         buffer
@@ -72,7 +73,7 @@ def encode_image(image):
 
 
 # ==========================================
-# 4. ROBOFLOW INFERENCE
+# 4. ROBOFLOW API
 # ==========================================
 
 def run_inference(image):
@@ -92,7 +93,7 @@ def run_inference(image):
     response = requests.post(
         API_URL,
         json=payload,
-        timeout=120
+        timeout=60
     )
 
     response.raise_for_status()
@@ -104,139 +105,25 @@ def run_inference(image):
             result["outputs"][0]
             ["predictions"]["predictions"]
         )
+
     except (KeyError, IndexError, TypeError):
         raise ValueError(
-            "Unexpected Roboflow response format."
+            "Roboflow returned an unexpected response."
         )
 
     return predictions
 
 
 # ==========================================
-# 5. BOX UTILITIES
+# 5. CONVERT PREDICTIONS INTO BOXES
 # ==========================================
 
-def prediction_to_box(prediction):
-
-    x = float(prediction["x"])
-    y = float(prediction["y"])
-    width = float(prediction["width"])
-    height = float(prediction["height"])
-
-    return [
-        x - width / 2,
-        y - height / 2,
-        x + width / 2,
-        y + height / 2
-    ]
-
-
-def box_iou(box_a, box_b):
-
-    x1 = max(box_a[0], box_b[0])
-    y1 = max(box_a[1], box_b[1])
-    x2 = min(box_a[2], box_b[2])
-    y2 = min(box_a[3], box_b[3])
-
-    intersection = max(0, x2 - x1) * max(0, y2 - y1)
-
-    area_a = (
-        max(0, box_a[2] - box_a[0]) *
-        max(0, box_a[3] - box_a[1])
-    )
-
-    area_b = (
-        max(0, box_b[2] - box_b[0]) *
-        max(0, box_b[3] - box_b[1])
-    )
-
-    union = area_a + area_b - intersection
-
-    if union <= 0:
-        return 0
-
-    return intersection / union
-
-
-# ==========================================
-# 6. REMOVE DUPLICATES BETWEEN TILES
-# ==========================================
-
-def remove_tile_duplicates(predictions):
-
-    predictions = sorted(
-        predictions,
-        key=lambda item: item["confidence"],
-        reverse=True
-    )
-
-    kept = []
-
-    for current in predictions:
-
-        current_box = current["box"]
-        duplicate = False
-
-        for previous in kept:
-
-            # Never remove detections from the same tile.
-            if current["tile_id"] == previous["tile_id"]:
-                continue
-
-            previous_box = previous["box"]
-
-            iou = box_iou(
-                current_box,
-                previous_box
-            )
-
-            cx1 = (current_box[0] + current_box[2]) / 2
-            cy1 = (current_box[1] + current_box[3]) / 2
-
-            cx2 = (previous_box[0] + previous_box[2]) / 2
-            cy2 = (previous_box[1] + previous_box[3]) / 2
-
-            width1 = current_box[2] - current_box[0]
-            height1 = current_box[3] - current_box[1]
-
-            width2 = previous_box[2] - previous_box[0]
-            height2 = previous_box[3] - previous_box[1]
-
-            close_centres = (
-                abs(cx1 - cx2) < 0.25 * min(width1, width2)
-                and
-                abs(cy1 - cy2) < 0.25 * min(height1, height2)
-            )
-
-            similar_size = (
-                0.65 < width1 / max(width2, 1) < 1.55
-                and
-                0.65 < height1 / max(height2, 1) < 1.55
-            )
-
-            if iou >= 0.40 or (
-                close_centres and similar_size
-            ):
-                duplicate = True
-                break
-
-        if not duplicate:
-            kept.append(current)
-
-    return kept
-
-
-# ==========================================
-# 7. FULL IMAGE DETECTION
-# ==========================================
-
-def detect_full_image(image):
+def get_valid_predictions(predictions, image):
 
     height, width = image.shape[:2]
 
-    predictions = run_inference(image)
-
-    final_predictions = []
+    boxes = []
+    scores = []
 
     for prediction in predictions:
 
@@ -247,102 +134,98 @@ def detect_full_image(image):
         if confidence < CONFIDENCE_THRESHOLD:
             continue
 
-        box = prediction_to_box(prediction)
+        center_x = float(prediction["x"])
+        center_y = float(prediction["y"])
+
+        box_width = float(prediction["width"])
+        box_height = float(prediction["height"])
+
+        x1 = int(center_x - box_width / 2)
+        y1 = int(center_y - box_height / 2)
+
+        x2 = int(center_x + box_width / 2)
+        y2 = int(center_y + box_height / 2)
+
+        x1 = max(0, min(x1, width - 1))
+        y1 = max(0, min(y1, height - 1))
+
+        x2 = max(0, min(x2, width - 1))
+        y2 = max(0, min(y2, height - 1))
+
+        if x2 <= x1 or y2 <= y1:
+            continue
+
+        boxes.append([
+            x1,
+            y1,
+            x2 - x1,
+            y2 - y1
+        ])
+
+        scores.append(confidence)
+
+    return boxes, scores
+
+
+# ==========================================
+# 6. REMOVE DUPLICATE BOXES
+# ==========================================
+
+def apply_nms(boxes, scores):
+
+    if not boxes:
+        return []
+
+    indices = cv2.dnn.NMSBoxes(
+        boxes,
+        scores,
+        CONFIDENCE_THRESHOLD,
+        NMS_IOU_THRESHOLD
+    )
+
+    if len(indices) == 0:
+        return []
+
+    return np.array(indices).flatten().tolist()
+
+
+# ==========================================
+# 7. DETECT BOTTLES
+# ==========================================
+
+def detect_bottles(image):
+
+    predictions = run_inference(image)
+
+    boxes, scores = get_valid_predictions(
+        predictions,
+        image
+    )
+
+    selected_indices = apply_nms(
+        boxes,
+        scores
+    )
+
+    final_predictions = []
+
+    for index in selected_indices:
+
+        x, y, width, height = boxes[index]
 
         final_predictions.append({
-            "box": box,
-            "confidence": confidence
+            "x1": x,
+            "y1": y,
+            "x2": x + width,
+            "y2": y + height,
+            "confidence": scores[index]
         })
 
     return final_predictions
 
 
 # ==========================================
-# 8. TILED IMAGE DETECTION
-# ==========================================
-
-def detect_tiled_image(image):
-
-    height, width = image.shape[:2]
-
-    tile_width = int(width * 0.60)
-    tile_height = int(height * 0.60)
-
-    x_positions = [
-        0,
-        max(0, width - tile_width)
-    ]
-
-    y_positions = [
-        0,
-        max(0, height - tile_height)
-    ]
-
-    all_predictions = []
-
-    tile_id = 0
-
-    for y_start in y_positions:
-
-        for x_start in x_positions:
-
-            x_end = min(
-                x_start + tile_width,
-                width
-            )
-
-            y_end = min(
-                y_start + tile_height,
-                height
-            )
-
-            tile = image[
-                y_start:y_end,
-                x_start:x_end
-            ]
-
-            if tile.size == 0:
-                tile_id += 1
-                continue
-
-            predictions = run_inference(tile)
-
-            for prediction in predictions:
-
-                confidence = float(
-                    prediction.get("confidence", 0)
-                )
-
-                if confidence < CONFIDENCE_THRESHOLD:
-                    continue
-
-                box = prediction_to_box(prediction)
-
-                # Convert tile coordinates to full image coordinates.
-                box[0] += x_start
-                box[2] += x_start
-                box[1] += y_start
-                box[3] += y_start
-
-                # Keep boxes inside the original image.
-                box[0] = max(0, min(box[0], width))
-                box[2] = max(0, min(box[2], width))
-                box[1] = max(0, min(box[1], height))
-                box[3] = max(0, min(box[3], height))
-
-                all_predictions.append({
-                    "box": box,
-                    "confidence": confidence,
-                    "tile_id": tile_id
-                })
-
-            tile_id += 1
-
-    return remove_tile_duplicates(all_predictions)
-
-
-# ==========================================
-# 9. DRAW DETECTIONS
+# 8. DRAW RESULTS
 # ==========================================
 
 def draw_detections(image, predictions):
@@ -351,11 +234,11 @@ def draw_detections(image, predictions):
 
     for prediction in predictions:
 
-        box = prediction["box"]
+        x1 = prediction["x1"]
+        y1 = prediction["y1"]
 
-        x1, y1, x2, y2 = [
-            int(value) for value in box
-        ]
+        x2 = prediction["x2"]
+        y2 = prediction["y2"]
 
         confidence = prediction["confidence"]
 
@@ -363,19 +246,19 @@ def draw_detections(image, predictions):
             output,
             (x1, y1),
             (x2, y2),
-            (0, 255, 0),
+            (0, 220, 100),
             1
         )
 
-        label = f"Full bottle {confidence:.2f}"
+        label = f"{confidence * 100:.0f}%"
 
         cv2.putText(
             output,
             label,
             (x1, max(15, y1 - 5)),
             cv2.FONT_HERSHEY_SIMPLEX,
-            0.40,
-            (0, 255, 0),
+            0.4,
+            (0, 220, 100),
             1
         )
 
@@ -384,8 +267,8 @@ def draw_detections(image, predictions):
     cv2.rectangle(
         output,
         (10, 10),
-        (230, 55),
-        (0, 0, 0),
+        (250, 55),
+        (20, 35, 25),
         -1
     )
 
@@ -394,7 +277,7 @@ def draw_detections(image, predictions):
         f"Total Bottles: {total}",
         (20, 40),
         cv2.FONT_HERSHEY_SIMPLEX,
-        0.85,
+        0.8,
         (255, 255, 255),
         2
     )
@@ -403,7 +286,7 @@ def draw_detections(image, predictions):
 
 
 # ==========================================
-# 10. LIVE CAMERA PROCESSOR
+# 9. LIVE CAMERA PROCESSOR
 # ==========================================
 
 class SmartCountProcessor(VideoProcessorBase):
@@ -414,11 +297,11 @@ class SmartCountProcessor(VideoProcessorBase):
 
         self.last_inference_time = 0
 
-        self.last_predictions = []
+        self.predictions = []
 
-        self.status = "Starting camera..."
+        self.status = "Waiting for camera..."
 
-        self.last_error = ""
+        self.error_message = ""
 
     def recv(self, frame):
 
@@ -437,37 +320,46 @@ class SmartCountProcessor(VideoProcessorBase):
 
             try:
 
-                predictions = detect_full_image(image)
+                new_predictions = detect_bottles(
+                    image
+                )
 
                 with self.lock:
-                    self.last_predictions = predictions
+
+                    self.predictions = new_predictions
+
                     self.status = "Detection active"
-                    self.last_error = ""
+
+                    self.error_message = ""
 
             except Exception as error:
 
                 with self.lock:
-                    self.status = "Detection error"
-                    self.last_error = str(error)
+
+                    self.status = "Detection failed"
+
+                    self.error_message = str(error)
 
         with self.lock:
 
-            predictions = list(
-                self.last_predictions
+            current_predictions = list(
+                self.predictions
             )
 
-            status = self.status
+            current_status = self.status
+
+            current_error = self.error_message
 
         output = draw_detections(
             image,
-            predictions
+            current_predictions
         )
 
-        if status != "Detection active":
+        if current_status != "Detection active":
 
             cv2.putText(
                 output,
-                status,
+                current_status,
                 (15, 85),
                 cv2.FONT_HERSHEY_SIMPLEX,
                 0.6,
@@ -482,7 +374,7 @@ class SmartCountProcessor(VideoProcessorBase):
 
 
 # ==========================================
-# 11. APP DESIGN
+# 10. APP HEADER
 # ==========================================
 
 st.title("📦 SmartCount AI")
@@ -493,6 +385,11 @@ st.caption(
 
 st.divider()
 
+
+# ==========================================
+# 11. TABS
+# ==========================================
+
 upload_tab, camera_tab = st.tabs([
     "📁 Upload Image",
     "📷 Live Camera"
@@ -500,23 +397,24 @@ upload_tab, camera_tab = st.tabs([
 
 
 # ==========================================
-# 12. IMAGE UPLOAD
+# 12. UPLOAD IMAGE
 # ==========================================
 
 with upload_tab:
 
-    st.subheader("Upload your inventory image")
+    st.subheader("Upload Inventory Image")
 
     uploaded_file = st.file_uploader(
         "Choose an image",
-        type=["jpg", "jpeg", "png"]
+        type=["jpg", "jpeg", "png"],
+        key="inventory_upload"
     )
 
     if uploaded_file is not None:
 
-        file_bytes = np.asarray(
-            bytearray(uploaded_file.read()),
-            dtype=np.uint8
+        file_bytes = np.frombuffer(
+            uploaded_file.getvalue(),
+            np.uint8
         )
 
         image = cv2.imdecode(
@@ -526,7 +424,7 @@ with upload_tab:
 
         if image is None:
 
-            st.error("Unable to read this image.")
+            st.error("Unable to open this image.")
 
         else:
 
@@ -546,12 +444,15 @@ with upload_tab:
             ):
 
                 with st.spinner(
-                    "Analyzing image with SmartCount AI..."
+                    "Counting bottles..."
                 ):
 
                     try:
 
-                        predictions = detect_tiled_image(
+                        # One full-image request.
+                        # No four-tile processing.
+
+                        predictions = detect_bottles(
                             image
                         )
 
@@ -596,9 +497,13 @@ with camera_tab:
     st.subheader("Live Bottle Counting")
 
     camera_choice = st.radio(
-        "Choose camera",
-        ["Back Camera", "Front Camera"],
-        horizontal=True
+        "Select Camera",
+        [
+            "Back Camera",
+            "Front Camera"
+        ],
+        horizontal=True,
+        key="camera_choice"
     )
 
     facing_mode = (
@@ -608,12 +513,14 @@ with camera_tab:
     )
 
     st.info(
-        "Allow camera permission when your browser asks."
+        "Tap START and allow camera permission "
+        "in your browser."
     )
 
     webrtc_streamer(
         key=f"smartcount-{facing_mode}",
         video_processor_factory=SmartCountProcessor,
+
         media_stream_constraints={
             "video": {
                 "facingMode": {
@@ -622,6 +529,7 @@ with camera_tab:
             },
             "audio": False
         },
+
         rtc_configuration={
             "iceServers": [
                 {
@@ -631,6 +539,7 @@ with camera_tab:
                 }
             ]
         },
+
         async_processing=True
     )
 
