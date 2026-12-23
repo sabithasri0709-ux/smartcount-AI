@@ -5,6 +5,7 @@ import requests
 import base64
 import time
 import numpy as np
+import threading
 
 from streamlit_webrtc import (
     webrtc_streamer,
@@ -39,7 +40,9 @@ API_URL = (
     f"{WORKSPACE}/workflows/{WORKFLOW_ID}"
 )
 
-CONFIDENCE_THRESHOLD = 0.50
+CONFIDENCE_THRESHOLD = 0.30
+
+INFERENCE_INTERVAL = 1.0
 
 
 # -----------------------------
@@ -48,7 +51,6 @@ CONFIDENCE_THRESHOLD = 0.50
 
 try:
     API_KEY = st.secrets["ROBOFLOW_API_KEY"].strip()
-
 except Exception:
     API_KEY = ""
 
@@ -59,7 +61,11 @@ except Exception:
 
 def detect_bottles(image, api_key):
 
-    success, buffer = cv2.imencode(".jpg", image)
+    success, buffer = cv2.imencode(
+        ".jpg",
+        image,
+        [cv2.IMWRITE_JPEG_QUALITY, 90]
+    )
 
     if not success:
         raise ValueError("Could not encode image.")
@@ -126,32 +132,35 @@ def draw_detections(image, predictions):
         x2 = min(image_width - 1, int(x + w / 2))
         y2 = min(image_height - 1, int(y + h / 2))
 
+        # Thin bounding box
         cv2.rectangle(
             image,
             (x1, y1),
             (x2, y2),
             (0, 255, 0),
-            2
+            1
         )
 
+        # Smaller label
         cv2.putText(
             image,
-            f"Full bottle {confidence:.2f}",
-            (x1, max(y1 - 10, 20)),
+            f"Bottle {confidence:.2f}",
+            (x1, max(y1 - 5, 15)),
             cv2.FONT_HERSHEY_SIMPLEX,
-            0.6,
+            0.40,
             (0, 255, 0),
-            2
+            1
         )
 
         total += 1
 
+    # Total count overlay
     cv2.putText(
         image,
         f"Total Bottles: {total}",
-        (20, 40),
+        (15, 35),
         cv2.FONT_HERSHEY_SIMPLEX,
-        1,
+        0.75,
         (0, 255, 255),
         2
     )
@@ -168,56 +177,85 @@ class SmartCountProcessor(VideoProcessorBase):
     def __init__(self, key):
 
         self.api_key = key
+
         self.last_inference = 0
+
         self.predictions = []
+
         self.status = "Waiting for detection..."
+
+        self.lock = threading.Lock()
 
     def recv(self, frame):
 
-        image = frame.to_ndarray(format="bgr24")
+        image = frame.to_ndarray(
+            format="bgr24"
+        )
 
         current_time = time.monotonic()
 
-        if current_time - self.last_inference >= 1:
+        if (
+            current_time - self.last_inference
+            >= INFERENCE_INTERVAL
+        ):
 
             self.last_inference = current_time
 
             try:
 
-                self.predictions = detect_bottles(
+                new_predictions = detect_bottles(
                     image,
                     self.api_key
                 )
 
-                self.status = "SmartCount AI: Detection active"
+                with self.lock:
+
+                    self.predictions = new_predictions
+
+                    self.status = (
+                        f"Detection active | "
+                        f"Raw predictions: {len(new_predictions)}"
+                    )
 
             except Exception as error:
 
-                self.predictions = []
+                # Keep the previous successful detections
+                with self.lock:
 
-                self.status = (
-                    f"API ERROR: {str(error)[:60]}"
+                    self.status = (
+                        f"API ERROR: {str(error)[:55]}"
+                    )
+
+                print(
+                    "Detection error:",
+                    error
                 )
 
-                print("Detection error:", error)
+        with self.lock:
 
-        image, total = draw_detections(
+            current_predictions = list(
+                self.predictions
+            )
+
+            current_status = self.status
+
+        result_image, total = draw_detections(
             image,
-            self.predictions
+            current_predictions
         )
 
         cv2.putText(
-            image,
-            self.status[:75],
-            (15, 90),
+            result_image,
+            current_status[:75],
+            (15, 65),
             cv2.FONT_HERSHEY_SIMPLEX,
-            0.45,
+            0.40,
             (255, 255, 255),
             1
         )
 
         return frame.from_ndarray(
-            image,
+            result_image,
             format="bgr24"
         )
 
@@ -234,7 +272,7 @@ st.write(
 
 
 # -----------------------------
-# CHECK API KEY
+# API KEY CHECK
 # -----------------------------
 
 if not API_KEY:
@@ -272,16 +310,21 @@ if input_mode == "Live Camera":
     )
 
     if camera_choice == "Back Camera":
+
         facing_mode = "environment"
+
     else:
+
         facing_mode = "user"
 
     st.info(
-        "Allow camera permission when your browser asks. "
-        "Point the camera at your bottles for automatic detection."
+        "Allow camera permission. "
+        "Point your camera at the bottles "
+        "for automatic detection."
     )
 
     webrtc_streamer(
+
         key=f"smartcount-{camera_choice}",
 
         video_processor_factory=lambda: SmartCountProcessor(
@@ -334,7 +377,9 @@ elif input_mode == "Upload Photo":
 
         if image is None:
 
-            st.error("Unable to read this image.")
+            st.error(
+                "Unable to read this image."
+            )
 
         else:
 
