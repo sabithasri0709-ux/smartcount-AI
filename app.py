@@ -56,15 +56,15 @@ except Exception:
 
 
 # -----------------------------
-# SINGLE IMAGE INFERENCE
+# ROBOFLOW DETECTION FUNCTION
 # -----------------------------
 
-def run_inference(image, api_key):
+def detect_bottles(image, api_key):
 
     success, buffer = cv2.imencode(
         ".jpg",
         image,
-        [cv2.IMWRITE_JPEG_QUALITY, 95]
+        [cv2.IMWRITE_JPEG_QUALITY, 90]
     )
 
     if not success:
@@ -103,192 +103,6 @@ def run_inference(image, api_key):
 
 
 # -----------------------------
-# CALCULATE BOX OVERLAP
-# -----------------------------
-
-def calculate_iou(a, b):
-
-    ax1 = a["x"] - a["width"] / 2
-    ay1 = a["y"] - a["height"] / 2
-    ax2 = a["x"] + a["width"] / 2
-    ay2 = a["y"] + a["height"] / 2
-
-    bx1 = b["x"] - b["width"] / 2
-    by1 = b["y"] - b["height"] / 2
-    bx2 = b["x"] + b["width"] / 2
-    by2 = b["y"] + b["height"] / 2
-
-    ix1 = max(ax1, bx1)
-    iy1 = max(ay1, by1)
-    ix2 = min(ax2, bx2)
-    iy2 = min(ay2, by2)
-
-    intersection = (
-        max(0, ix2 - ix1) *
-        max(0, iy2 - iy1)
-    )
-
-    area_a = a["width"] * a["height"]
-    area_b = b["width"] * b["height"]
-
-    union = area_a + area_b - intersection
-
-    return intersection / union if union > 0 else 0
-
-
-# -----------------------------
-# REMOVE DUPLICATE BOXES
-# -----------------------------
-
-def remove_duplicates(predictions):
-
-    candidates = [
-        p.copy()
-        for p in predictions
-        if p.get("confidence", 0) >= CONFIDENCE_THRESHOLD
-    ]
-
-    candidates.sort(
-        key=lambda p: p.get("confidence", 0),
-        reverse=True
-    )
-
-    final_predictions = []
-
-    for candidate in candidates:
-
-        duplicate = False
-
-        for kept in final_predictions:
-
-            # Calculate box overlap
-            iou = calculate_iou(candidate, kept)
-
-            # Candidate box coordinates
-            ax1 = candidate["x"] - candidate["width"] / 2
-            ay1 = candidate["y"] - candidate["height"] / 2
-            ax2 = candidate["x"] + candidate["width"] / 2
-            ay2 = candidate["y"] + candidate["height"] / 2
-
-            # Existing box coordinates
-            bx1 = kept["x"] - kept["width"] / 2
-            by1 = kept["y"] - kept["height"] / 2
-            bx2 = kept["x"] + kept["width"] / 2
-            by2 = kept["y"] + kept["height"] / 2
-
-            intersection_width = max(
-                0,
-                min(ax2, bx2) - max(ax1, bx1)
-            )
-
-            intersection_height = max(
-                0,
-                min(ay2, by2) - max(ay1, by1)
-            )
-
-            intersection = (
-                intersection_width *
-                intersection_height
-            )
-
-            area_candidate = (
-                candidate["width"] *
-                candidate["height"]
-            )
-
-            area_kept = (
-                kept["width"] *
-                kept["height"]
-            )
-
-            smaller_area = min(
-                area_candidate,
-                area_kept
-            )
-
-            containment = (
-                intersection / smaller_area
-                if smaller_area > 0 else 0
-            )
-
-            # Remove highly overlapping duplicate boxes
-            if iou > 0.45 or containment > 0.85:
-
-                duplicate = True
-                break
-
-        if not duplicate:
-            final_predictions.append(candidate)
-
-    return final_predictions
-
-
-# -----------------------------
-# ROBOFLOW DETECTION FUNCTION
-# -----------------------------
-
-def detect_bottles(image, api_key, tiled=False):
-
-    if not tiled:
-
-        predictions = run_inference(
-            image,
-            api_key
-        )
-
-        return remove_duplicates(predictions)
-
-    height, width = image.shape[:2]
-
-    # Four overlapping sections
-    tile_width = int(width * 0.55)
-    tile_height = int(height * 0.55)
-
-    x_positions = [
-        0,
-        width - tile_width
-    ]
-
-    y_positions = [
-        0,
-        height - tile_height
-    ]
-
-    all_predictions = []
-
-    for y0 in y_positions:
-
-        for x0 in x_positions:
-
-            crop = image[
-                y0:y0 + tile_height,
-                x0:x0 + tile_width
-            ]
-
-            predictions = run_inference(
-                crop,
-                api_key
-            )
-
-            for item in predictions:
-
-                new_item = item.copy()
-
-                # Convert tile coordinates to full image coordinates
-                new_item["x"] = item["x"] + x0
-                new_item["y"] = item["y"] + y0
-
-                all_predictions.append(new_item)
-
-    # Remove duplicate detections
-    final_predictions = remove_duplicates(
-        all_predictions
-    )
-
-    return final_predictions
-
-
-# -----------------------------
 # DRAW DETECTIONS
 # -----------------------------
 
@@ -318,7 +132,7 @@ def draw_detections(image, predictions):
         x2 = min(image_width - 1, int(x + w / 2))
         y2 = min(image_height - 1, int(y + h / 2))
 
-        # Thin green bounding box
+        # Thin bounding box
         cv2.rectangle(
             image,
             (x1, y1),
@@ -327,7 +141,7 @@ def draw_detections(image, predictions):
             1
         )
 
-        # Smaller confidence label
+        # Smaller label
         cv2.putText(
             image,
             f"Bottle {confidence:.2f}",
@@ -391,8 +205,7 @@ class SmartCountProcessor(VideoProcessorBase):
 
                 new_predictions = detect_bottles(
                     image,
-                    self.api_key,
-                    tiled=False
+                    self.api_key
                 )
 
                 with self.lock:
@@ -400,13 +213,13 @@ class SmartCountProcessor(VideoProcessorBase):
                     self.predictions = new_predictions
 
                     self.status = (
-                        "Detection active | "
+                        f"Detection active | "
                         f"Raw predictions: {len(new_predictions)}"
                     )
 
             except Exception as error:
 
-                # Retain previous successful detections
+                # Keep the previous successful detections
                 with self.lock:
 
                     self.status = (
@@ -585,15 +398,14 @@ elif input_mode == "Upload Photo":
             ):
 
                 with st.spinner(
-                    "SmartCount AI is detecting bottles in four sections..."
+                    "SmartCount AI is detecting bottles..."
                 ):
 
                     try:
 
                         predictions = detect_bottles(
                             image,
-                            API_KEY,
-                            tiled=True
+                            API_KEY
                         )
 
                         result_image, total = draw_detections(
