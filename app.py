@@ -1,3 +1,4 @@
+
 import streamlit as st
 import cv2
 import requests
@@ -130,6 +131,10 @@ class SmartCountProcessor(VideoProcessorBase):
                 response = requests.post(
                     API_URL,
                     json=payload,
+                    headers={
+                        "Authorization": f"Bearer {self.api_key}",
+                        "Content-Type": "application/json"
+                    },
                     timeout=30
                 )
 
