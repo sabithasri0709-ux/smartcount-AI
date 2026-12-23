@@ -1,4 +1,3 @@
-
 import streamlit as st
 import cv2
 import requests
@@ -13,7 +12,7 @@ from streamlit_webrtc import webrtc_streamer, VideoProcessorBase
 WORKSPACE = "inventory-5wcwr"
 
 WORKFLOW_ID = (
-    "product-detector-nerm5-rfdetr-small-t1-"
+    "product-detector-nerm5-5-rfdetr-small-t1-"
     "vproduct-detector-nerm5-5-rfdetr-small-t1-logic"
 )
 
@@ -23,6 +22,41 @@ API_URL = (
 )
 
 CONFIDENCE_THRESHOLD = 0.50
+
+
+# -----------------------------
+# EXTRACT PREDICTIONS
+# -----------------------------
+
+def extract_predictions(data):
+
+    if isinstance(data, dict):
+
+        predictions = data.get("predictions")
+
+        if isinstance(predictions, list):
+            return predictions
+
+        if isinstance(predictions, dict):
+            found = extract_predictions(predictions)
+            if found is not None:
+                return found
+
+        for value in data.values():
+            found = extract_predictions(value)
+
+            if found is not None:
+                return found
+
+    elif isinstance(data, list):
+
+        for item in data:
+            found = extract_predictions(item)
+
+            if found is not None:
+                return found
+
+    return None
 
 
 # -----------------------------
@@ -44,7 +78,10 @@ api_key = st.sidebar.text_input(
     help="Enter your private Roboflow API key."
 )
 
-st.info("Enter your Roboflow API key in the sidebar, then start the camera.")
+st.info(
+    "Enter your Roboflow API key in the sidebar, "
+    "then start the camera."
+)
 
 
 # -----------------------------
@@ -54,9 +91,12 @@ st.info("Enter your Roboflow API key in the sidebar, then start the camera.")
 class SmartCountProcessor(VideoProcessorBase):
 
     def __init__(self, key):
+
         self.api_key = key
         self.last_inference = 0
         self.predictions = []
+        self.status = "Waiting for camera..."
+        self.status_color = (0, 255, 255)
 
     def recv(self, frame):
 
@@ -70,6 +110,7 @@ class SmartCountProcessor(VideoProcessorBase):
             self.last_inference = current_time
 
             try:
+
                 _, buffer = cv2.imencode(".jpg", image)
 
                 image_base64 = base64.b64encode(
@@ -96,21 +137,73 @@ class SmartCountProcessor(VideoProcessorBase):
 
                 result = response.json()
 
-                self.predictions = (
-                    result["outputs"][0]
-                    ["predictions"]["predictions"]
-                )
+                predictions = extract_predictions(result)
+
+                if predictions is None:
+
+                    self.predictions = []
+                    self.status = (
+                        "API OK - Prediction field not found"
+                    )
+                    self.status_color = (0, 165, 255)
+
+                    print(
+                        "Roboflow response structure:",
+                        str(result)[:1500]
+                    )
+
+                else:
+
+                    self.predictions = predictions
+
+                    self.status = (
+                        f"API OK - {len(predictions)} "
+                        "raw predictions"
+                    )
+
+                    self.status_color = (0, 255, 0)
+
+                    print(
+                        "Roboflow predictions:",
+                        len(predictions)
+                    )
 
             except Exception as error:
+
+                self.predictions = []
+
+                self.status = (
+                    f"API ERROR: {str(error)[:65]}"
+                )
+
+                self.status_color = (0, 0, 255)
+
                 print("Detection error:", error)
+
+        # -----------------------------
+        # DRAW DETECTION BOXES
+        # -----------------------------
 
         total = 0
 
         for prediction in self.predictions:
 
+            if not isinstance(prediction, dict):
+                continue
+
             confidence = prediction.get("confidence", 0)
 
             if confidence < CONFIDENCE_THRESHOLD:
+                continue
+
+            required_values = [
+                "x", "y", "width", "height"
+            ]
+
+            if not all(
+                key in prediction
+                for key in required_values
+            ):
                 continue
 
             total += 1
@@ -145,17 +238,34 @@ class SmartCountProcessor(VideoProcessorBase):
                 2
             )
 
+        # -----------------------------
+        # DISPLAY STATUS AND COUNT
+        # -----------------------------
+
+        cv2.putText(
+            image,
+            self.status[:75],
+            (15, 30),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.55,
+            self.status_color,
+            2
+        )
+
         cv2.putText(
             image,
             f"Total Products: {total}",
-            (20, 40),
+            (15, 65),
             cv2.FONT_HERSHEY_SIMPLEX,
-            1,
+            0.9,
             (0, 255, 255),
             2
         )
 
-        return frame.from_ndarray(image, format="bgr24")
+        return frame.from_ndarray(
+            image,
+            format="bgr24"
+        )
 
 
 # -----------------------------
@@ -177,4 +287,8 @@ if api_key:
     )
 
 else:
-    st.warning("Please enter your Roboflow API key to start detection.")
+
+    st.warning(
+        "Please enter your Roboflow API key "
+        "to start detection."
+    )
