@@ -13,7 +13,7 @@ from threading import Lock
 
 
 # ==========================================
-# SMARTCOUNT AI CONFIGURATION
+# 1. SMARTCOUNT AI CONFIGURATION
 # ==========================================
 
 WORKSPACE = "inventory-5wcwr"
@@ -28,12 +28,13 @@ API_URL = (
     f"{WORKSPACE}/workflows/{WORKFLOW_ID}"
 )
 
-CONFIDENCE_THRESHOLD = 0.30
+CONFIDENCE_THRESHOLD = 0.50
+
 INFERENCE_INTERVAL = 1.0
 
 
 # ==========================================
-# PAGE CONFIGURATION
+# 2. PAGE CONFIGURATION
 # ==========================================
 
 st.set_page_config(
@@ -47,21 +48,23 @@ st.caption("AI-powered full bottle counting system")
 
 
 # ==========================================
-# LOAD API KEY FROM STREAMLIT SECRETS
+# 3. LOAD API KEY
 # ==========================================
 
 try:
     API_KEY = st.secrets["ROBOFLOW_API_KEY"].strip()
+
 except Exception:
     st.error(
         "Roboflow API key not found. "
-        "Please configure ROBOFLOW_API_KEY in Streamlit Secrets."
+        "Please configure ROBOFLOW_API_KEY "
+        "in Streamlit Secrets."
     )
     st.stop()
 
 
 # ==========================================
-# ROBOFLOW INFERENCE
+# 4. ROBOFLOW INFERENCE
 # ==========================================
 
 def run_inference(image, api_key):
@@ -100,114 +103,168 @@ def run_inference(image, api_key):
     result = response.json()
 
     predictions = (
-        result["outputs"][0]["predictions"]["predictions"]
+        result["outputs"][0]
+        ["predictions"]["predictions"]
     )
 
     return predictions
 
 
 # ==========================================
-# CALCULATE BOX OVERLAP
+# 5. BOX GEOMETRY
 # ==========================================
 
-def calculate_iou(box1, box2):
+def get_box_coordinates(pred):
 
-    x1 = max(
-        box1["x"] - box1["width"] / 2,
-        box2["x"] - box2["width"] / 2
+    x = float(pred["x"])
+    y = float(pred["y"])
+
+    w = float(pred["width"])
+    h = float(pred["height"])
+
+    return (
+        x - w / 2,
+        y - h / 2,
+        x + w / 2,
+        y + h / 2
     )
 
-    y1 = max(
-        box1["y"] - box1["height"] / 2,
-        box2["y"] - box2["height"] / 2
+
+def calculate_overlap(box1, box2):
+
+    ax1, ay1, ax2, ay2 = get_box_coordinates(box1)
+    bx1, by1, bx2, by2 = get_box_coordinates(box2)
+
+    ix1 = max(ax1, bx1)
+    iy1 = max(ay1, by1)
+
+    ix2 = min(ax2, bx2)
+    iy2 = min(ay2, by2)
+
+    intersection = (
+        max(0, ix2 - ix1) *
+        max(0, iy2 - iy1)
     )
 
-    x2 = min(
-        box1["x"] + box1["width"] / 2,
-        box2["x"] + box2["width"] / 2
-    )
-
-    y2 = min(
-        box1["y"] + box1["height"] / 2,
-        box2["y"] + box2["height"] / 2
-    )
-
-    intersection = max(0, x2 - x1) * max(0, y2 - y1)
-
-    area1 = box1["width"] * box1["height"]
-    area2 = box2["width"] * box2["height"]
+    area1 = max(0, ax2 - ax1) * max(0, ay2 - ay1)
+    area2 = max(0, bx2 - bx1) * max(0, by2 - by1)
 
     union = area1 + area2 - intersection
 
-    if union <= 0:
-        return 0
+    iou = (
+        intersection / union
+        if union > 0 else 0
+    )
 
-    return intersection / union
+    smaller_area = min(area1, area2)
+
+    containment = (
+        intersection / smaller_area
+        if smaller_area > 0 else 0
+    )
+
+    return iou, containment
 
 
 # ==========================================
-# REMOVE DUPLICATE DETECTIONS
+# 6. SMART DUPLICATE REMOVAL
 # ==========================================
 
 def remove_duplicates(predictions):
 
-    predictions = sorted(
-        predictions,
-        key=lambda item: item.get("confidence", 0),
+    candidates = []
+
+    for pred in predictions:
+
+        confidence = float(
+            pred.get("confidence", 0)
+        )
+
+        width = float(pred.get("width", 0))
+        height = float(pred.get("height", 0))
+
+        if confidence < CONFIDENCE_THRESHOLD:
+            continue
+
+        if width <= 0 or height <= 0:
+            continue
+
+        area = width * height
+
+        # Slightly favour complete-bottle-sized boxes
+        priority = confidence * (
+            1 + 0.05 * np.log1p(area / 1000)
+        )
+
+        candidates.append(
+            (priority, pred)
+        )
+
+    candidates.sort(
+        key=lambda item: item[0],
         reverse=True
     )
 
     final_predictions = []
 
-    for prediction in predictions:
+    for priority, candidate in candidates:
 
         duplicate = False
 
         for existing in final_predictions:
 
-            iou = calculate_iou(
-                prediction,
+            iou, containment = calculate_overlap(
+                candidate,
                 existing
             )
 
-            if iou > 0.70:
+            # Similar or heavily overlapping boxes
+            if iou >= 0.40:
+
+                duplicate = True
+                break
+
+            # Smaller boxes inside a larger bottle box
+            if containment >= 0.85:
+
                 duplicate = True
                 break
 
         if not duplicate:
-            final_predictions.append(prediction)
+            final_predictions.append(candidate)
 
     return final_predictions
 
 
 # ==========================================
-# IMAGE TILING FOR UPLOAD DETECTION
+# 7. FULL IMAGE DETECTION
 # ==========================================
 
 def detect_bottles(image, api_key, tiled=False):
 
     if not tiled:
-        predictions = run_inference(image, api_key)
 
-        return [
-            p for p in predictions
-            if p.get("confidence", 0) >= CONFIDENCE_THRESHOLD
-        ]
+        predictions = run_inference(
+            image,
+            api_key
+        )
+
+        return remove_duplicates(predictions)
 
     height, width = image.shape[:2]
 
-    tile_width = int(width * 0.55)
-    tile_height = int(height * 0.55)
+    tile_width = max(1, int(width * 0.55))
+    tile_height = max(1, int(height * 0.55))
 
-    x_positions = [
+    x_positions = sorted(set([
         0,
         max(0, width - tile_width)
-    ]
+    ]))
 
-    y_positions = [
+    y_positions = sorted(set([
         0,
         max(0, height - tile_height)
-    ]
+    ]))
 
     all_predictions = []
 
@@ -230,19 +287,14 @@ def detect_bottles(image, api_key, tiled=False):
 
             for prediction in tile_predictions:
 
-                if prediction.get(
-                    "confidence", 0
-                ) < CONFIDENCE_THRESHOLD:
-                    continue
-
                 adjusted = prediction.copy()
 
                 adjusted["x"] = (
-                    prediction["x"] + x_start
+                    float(prediction["x"]) + x_start
                 )
 
                 adjusted["y"] = (
-                    prediction["y"] + y_start
+                    float(prediction["y"]) + y_start
                 )
 
                 all_predictions.append(adjusted)
@@ -251,7 +303,7 @@ def detect_bottles(image, api_key, tiled=False):
 
 
 # ==========================================
-# DRAW CLEAR BOUNDING BOXES
+# 8. DRAW DETECTION BOXES
 # ==========================================
 
 def draw_detections(image, predictions):
@@ -269,11 +321,11 @@ def draw_detections(image, predictions):
         if confidence < CONFIDENCE_THRESHOLD:
             continue
 
-        x = int(pred["x"])
-        y = int(pred["y"])
+        x = float(pred["x"])
+        y = float(pred["y"])
 
-        w = int(pred["width"])
-        h = int(pred["height"])
+        w = float(pred["width"])
+        h = float(pred["height"])
 
         x1 = max(0, int(x - w / 2))
         y1 = max(0, int(y - h / 2))
@@ -288,6 +340,9 @@ def draw_detections(image, predictions):
             int(y + h / 2)
         )
 
+        if x2 <= x1 or y2 <= y1:
+            continue
+
         # Bright green bounding box
         cv2.rectangle(
             output,
@@ -297,7 +352,6 @@ def draw_detections(image, predictions):
             3
         )
 
-        # Bottle confidence label
         label = f"Bottle {confidence:.2f}"
 
         font = cv2.FONT_HERSHEY_SIMPLEX
@@ -313,18 +367,27 @@ def draw_detections(image, predictions):
             )
         )
 
-        label_y = max(text_height + 10, y1)
+        label_y = max(
+            text_height + 10,
+            y1
+        )
 
         # Green label background
         cv2.rectangle(
             output,
-            (x1, label_y - text_height - 10),
-            (x1 + text_width + 10, label_y + baseline),
+            (
+                x1,
+                label_y - text_height - 10
+            ),
+            (
+                x1 + text_width + 10,
+                label_y + baseline
+            ),
             (0, 255, 0),
             -1
         )
 
-        # Black label text
+        # Black text
         cv2.putText(
             output,
             label,
@@ -337,11 +400,11 @@ def draw_detections(image, predictions):
 
         total += 1
 
-    # Total bottle count
+    # Total count overlay
     cv2.rectangle(
         output,
         (10, 10),
-        (310, 65),
+        (330, 70),
         (0, 0, 0),
         -1
     )
@@ -349,7 +412,7 @@ def draw_detections(image, predictions):
     cv2.putText(
         output,
         f"TOTAL BOTTLES: {total}",
-        (20, 48),
+        (20, 49),
         cv2.FONT_HERSHEY_SIMPLEX,
         0.85,
         (0, 255, 0),
@@ -360,7 +423,7 @@ def draw_detections(image, predictions):
 
 
 # ==========================================
-# LIVE CAMERA PROCESSOR
+# 9. LIVE CAMERA PROCESSOR
 # ==========================================
 
 class SmartCountProcessor(VideoProcessorBase):
@@ -368,9 +431,13 @@ class SmartCountProcessor(VideoProcessorBase):
     def __init__(self):
 
         self.api_key = API_KEY
+
         self.predictions = []
+
         self.last_inference_time = 0
+
         self.lock = Lock()
+
         self.status = "Starting camera..."
 
     def recv(self, frame):
@@ -397,15 +464,21 @@ class SmartCountProcessor(VideoProcessorBase):
                 )
 
                 with self.lock:
+
                     self.predictions = predictions
+
                     self.status = "Detection active"
 
             except Exception as error:
 
                 with self.lock:
+
                     self.status = "Detection error"
 
-                print("Camera detection error:", error)
+                print(
+                    "Camera detection error:",
+                    error
+                )
 
         with self.lock:
 
@@ -420,7 +493,6 @@ class SmartCountProcessor(VideoProcessorBase):
             current_predictions
         )
 
-        # Camera status
         cv2.putText(
             output,
             current_status,
@@ -438,7 +510,7 @@ class SmartCountProcessor(VideoProcessorBase):
 
 
 # ==========================================
-# APP MODE SELECTION
+# 10. MODE SELECTION
 # ==========================================
 
 mode = st.radio(
@@ -452,7 +524,7 @@ mode = st.radio(
 
 
 # ==========================================
-# IMAGE UPLOAD MODE
+# 11. UPLOAD IMAGE MODE
 # ==========================================
 
 if mode == "Upload Image":
@@ -483,7 +555,7 @@ if mode == "Upload Image":
         )
 
         if st.button(
-            "🔍 Count Bottles",
+            "🔴 Count Bottles",
             type="primary"
         ):
 
@@ -504,14 +576,18 @@ if mode == "Upload Image":
                         predictions
                     )
 
-                st.success("Detection completed!")
+                st.success(
+                    "Detection completed!"
+                )
 
                 st.metric(
                     "Total Bottles Detected",
                     total
                 )
 
-                st.subheader("Detection Result")
+                st.subheader(
+                    "Detection Result"
+                )
 
                 st.image(
                     output,
@@ -527,7 +603,7 @@ if mode == "Upload Image":
 
 
 # ==========================================
-# LIVE CAMERA MODE
+# 12. LIVE CAMERA MODE
 # ==========================================
 
 elif mode == "Live Camera":
@@ -548,8 +624,8 @@ elif mode == "Live Camera":
     )
 
     st.info(
-        "Start the camera and point it towards "
-        "the bottles."
+        "Start the camera and point it "
+        "towards the bottles."
     )
 
     webrtc_streamer(
@@ -578,13 +654,12 @@ elif mode == "Live Camera":
     )
 
     st.caption(
-        "Live camera uses one full-frame inference "
-        "per interval."
+        "Live camera uses full-frame detection."
     )
 
 
 # ==========================================
-# FOOTER
+# 13. FOOTER
 # ==========================================
 
 st.divider()
