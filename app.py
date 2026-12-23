@@ -6,7 +6,21 @@ import base64
 import time
 import numpy as np
 
-from streamlit_webrtc import webrtc_streamer, VideoProcessorBase
+from streamlit_webrtc import (
+    webrtc_streamer,
+    VideoProcessorBase,
+)
+
+
+# -----------------------------
+# PAGE CONFIGURATION
+# -----------------------------
+
+st.set_page_config(
+    page_title="SmartCount AI",
+    page_icon="📦",
+    layout="wide"
+)
 
 
 # -----------------------------
@@ -26,6 +40,17 @@ API_URL = (
 )
 
 CONFIDENCE_THRESHOLD = 0.50
+
+
+# -----------------------------
+# SECURE API KEY
+# -----------------------------
+
+try:
+    API_KEY = st.secrets["ROBOFLOW_API_KEY"].strip()
+
+except Exception:
+    API_KEY = ""
 
 
 # -----------------------------
@@ -53,11 +78,10 @@ def detect_bottles(image, api_key):
         }
     }
 
-    # Same authentication method as working roboflow_test.py
     response = requests.post(
         API_URL,
         json=payload,
-        timeout=120
+        timeout=60
     )
 
     response.raise_for_status()
@@ -165,9 +189,7 @@ class SmartCountProcessor(VideoProcessorBase):
                     self.api_key
                 )
 
-                self.status = (
-                    f"Roboflow OK: {len(self.predictions)} predictions"
-                )
+                self.status = "SmartCount AI: Detection active"
 
             except Exception as error:
 
@@ -201,14 +223,8 @@ class SmartCountProcessor(VideoProcessorBase):
 
 
 # -----------------------------
-# PAGE DESIGN
+# APPLICATION TITLE
 # -----------------------------
-
-st.set_page_config(
-    page_title="SmartCount AI",
-    page_icon="📦",
-    layout="wide"
-)
 
 st.title("📦 SmartCount AI")
 
@@ -216,14 +232,20 @@ st.write(
     "Real-time AI product detection and counting"
 )
 
-api_key = st.sidebar.text_input(
-    "Roboflow API Key",
-    type="password"
-)
 
-st.sidebar.info(
-    "Enter your private Roboflow API key."
-)
+# -----------------------------
+# CHECK API KEY
+# -----------------------------
+
+if not API_KEY:
+
+    st.error(
+        "Roboflow API key is missing. "
+        "Please configure ROBOFLOW_API_KEY "
+        "in Streamlit Cloud Secrets."
+    )
+
+    st.stop()
 
 
 # -----------------------------
@@ -241,122 +263,126 @@ input_mode = st.radio(
 # LIVE CAMERA
 # -----------------------------
 
-if api_key:
+if input_mode == "Live Camera":
 
-    if input_mode == "Live Camera":
+    camera_choice = st.radio(
+        "Select Camera",
+        ["Back Camera", "Front Camera"],
+        horizontal=True
+    )
 
-        camera_choice = st.radio(
-            "Select Camera",
-            ["Back Camera", "Front Camera"],
-            horizontal=True
-        )
+    if camera_choice == "Back Camera":
+        facing_mode = "environment"
+    else:
+        facing_mode = "user"
 
-        if camera_choice == "Back Camera":
-            facing_mode = "environment"
-        else:
-            facing_mode = "user"
+    st.info(
+        "Allow camera permission when your browser asks. "
+        "Point the camera at your bottles for automatic detection."
+    )
 
-        st.info(
-            "Point your camera at the bottles. "
-            "Detection happens automatically."
-        )
+    webrtc_streamer(
+        key=f"smartcount-{camera_choice}",
 
-        webrtc_streamer(
-            key=f"smartcount-{camera_choice}",
-            video_processor_factory=lambda: SmartCountProcessor(
-                api_key
-            ),
-            media_stream_constraints={
-                "video": {
-                    "facingMode": facing_mode
-                },
-                "audio": False
+        video_processor_factory=lambda: SmartCountProcessor(
+            API_KEY
+        ),
+
+        media_stream_constraints={
+            "video": {
+                "facingMode": facing_mode
             },
-            async_processing=True
+            "audio": False
+        },
+
+        rtc_configuration={
+            "iceServers": [
+                {
+                    "urls": [
+                        "stun:stun.l.google.com:19302"
+                    ]
+                }
+            ]
+        },
+
+        async_processing=True
+    )
+
+
+# -----------------------------
+# UPLOAD PHOTO
+# -----------------------------
+
+elif input_mode == "Upload Photo":
+
+    uploaded_file = st.file_uploader(
+        "Choose a bottle image from your gallery",
+        type=["jpg", "jpeg", "png"]
+    )
+
+    if uploaded_file is not None:
+
+        file_bytes = np.frombuffer(
+            uploaded_file.getvalue(),
+            np.uint8
         )
 
-
-    # -----------------------------
-    # UPLOAD PHOTO
-    # -----------------------------
-
-    elif input_mode == "Upload Photo":
-
-        uploaded_file = st.file_uploader(
-            "Choose a bottle image from your gallery",
-            type=["jpg", "jpeg", "png"]
+        image = cv2.imdecode(
+            file_bytes,
+            cv2.IMREAD_COLOR
         )
 
-        if uploaded_file is not None:
+        if image is None:
 
-            file_bytes = np.frombuffer(
-                uploaded_file.getvalue(),
-                np.uint8
+            st.error("Unable to read this image.")
+
+        else:
+
+            st.image(
+                cv2.cvtColor(
+                    image,
+                    cv2.COLOR_BGR2RGB
+                ),
+                caption="Uploaded Image",
+                use_container_width=True
             )
 
-            image = cv2.imdecode(
-                file_bytes,
-                cv2.IMREAD_COLOR
-            )
+            if st.button(
+                "Detect and Count Bottles",
+                type="primary"
+            ):
 
-            if image is None:
-
-                st.error("Unable to read this image.")
-
-            else:
-
-                st.image(
-                    cv2.cvtColor(
-                        image,
-                        cv2.COLOR_BGR2RGB
-                    ),
-                    caption="Uploaded Image",
-                    use_container_width=True
-                )
-
-                if st.button(
-                    "Detect and Count Bottles",
-                    type="primary"
+                with st.spinner(
+                    "SmartCount AI is detecting bottles..."
                 ):
 
-                    with st.spinner(
-                        "SmartCount AI is detecting bottles..."
-                    ):
+                    try:
 
-                        try:
+                        predictions = detect_bottles(
+                            image,
+                            API_KEY
+                        )
 
-                            predictions = detect_bottles(
-                                image,
-                                api_key
-                            )
+                        result_image, total = draw_detections(
+                            image,
+                            predictions
+                        )
 
-                            result_image, total = draw_detections(
-                                image,
-                                predictions
-                            )
+                        st.success(
+                            f"Total Bottles Detected: {total}"
+                        )
 
-                            st.success(
-                                f"Total Bottles Detected: {total}"
-                            )
+                        st.image(
+                            cv2.cvtColor(
+                                result_image,
+                                cv2.COLOR_BGR2RGB
+                            ),
+                            caption="Detection Result",
+                            use_container_width=True
+                        )
 
-                            st.image(
-                                cv2.cvtColor(
-                                    result_image,
-                                    cv2.COLOR_BGR2RGB
-                                ),
-                                caption="Detection Result",
-                                use_container_width=True
-                            )
+                    except Exception as error:
 
-                        except Exception as error:
-
-                            st.error(
-                                f"Detection failed: {error}"
-                            )
-
-else:
-
-    st.warning(
-        "Please enter your Roboflow API key "
-        "in the sidebar to start detection."
-    )
+                        st.error(
+                            f"Detection failed: {error}"
+                        )
