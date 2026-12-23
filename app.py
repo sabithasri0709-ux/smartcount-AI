@@ -1,6 +1,4 @@
-
 import streamlit as st
-import streamlit.components.v1 as components
 import cv2
 import requests
 import base64
@@ -8,13 +6,12 @@ import time
 import av
 import threading
 import numpy as np
-
 from streamlit_webrtc import webrtc_streamer, VideoProcessorBase
 
 
-# ==================================================
+# =========================================================
 # 1. PAGE CONFIGURATION
-# ==================================================
+# =========================================================
 
 st.set_page_config(
     page_title="SmartCount AI",
@@ -26,12 +23,11 @@ st.title("📦 SmartCount AI")
 st.caption("AI-powered full bottle and container counting")
 
 
-# ==================================================
+# =========================================================
 # 2. ROBOFLOW CONFIGURATION
-# ==================================================
+# =========================================================
 
 WORKSPACE = "inventory-5wcwr"
-
 WORKFLOW_ID = (
     "product-detector-nerm5-5-rfdetr-small-t1-"
     "vproduct-detector-nerm5-5-rfdetr-small-t1-logic"
@@ -42,57 +38,86 @@ API_URL = (
     f"{WORKSPACE}/workflows/{WORKFLOW_ID}"
 )
 
-# Starting point from our earlier successful tests.
 CONFIDENCE_THRESHOLD = 0.25
 
-# Live inference interval
-LIVE_INTERVAL = 2.0
+# Image upload: smaller overlapping crops can help find small bottles.
+TILE_SIZE = 800
+TILE_OVERLAP = 0.20
+
+# Live camera uses one full-frame request at a slower interval
+# to avoid sending too many requests from the phone camera.
+LIVE_INTERVAL = 3.0
+LIVE_MAX_WIDTH = 960
 
 
 try:
     API_KEY = st.secrets["ROBOFLOW_API_KEY"].strip()
-
 except Exception:
-    st.error(
-        "ROBOFLOW_API_KEY is missing from Streamlit Secrets."
-    )
+    st.error("ROBOFLOW_API_KEY is missing from Streamlit Secrets.")
     st.stop()
 
 
-# ==================================================
-# 3. IMAGE ENCODING
-# ==================================================
+# =========================================================
+# 3. IMAGE HELPERS
+# =========================================================
 
 def encode_image(image):
-
     success, buffer = cv2.imencode(
         ".jpg",
         image,
         [int(cv2.IMWRITE_JPEG_QUALITY), 90]
     )
-
     if not success:
         raise ValueError("Unable to encode image.")
-
-    return base64.b64encode(
-        buffer
-    ).decode("utf-8")
+    return base64.b64encode(buffer).decode("utf-8")
 
 
-# ==================================================
-# 4. ROBOFLOW DETECTION
-# ==================================================
+def get_tile_starts(length, tile_size, overlap):
+    """Return tile start positions that cover the full dimension."""
+    if length <= tile_size:
+        return [0]
 
-def detect_bottles(image):
+    stride = max(1, int(tile_size * (1 - overlap)))
+    starts = list(range(0, max(1, length - tile_size + 1), stride))
+    last_start = length - tile_size
 
-    image_base64 = encode_image(image)
+    if not starts or starts[-1] != last_start:
+        starts.append(last_start)
 
+    return sorted(set(starts))
+
+
+def make_tiles(image, tile_size=TILE_SIZE, overlap=TILE_OVERLAP):
+    """Create overlapping tiles and retain each tile's original offset."""
+    height, width = image.shape[:2]
+
+    tile_w = min(tile_size, width)
+    tile_h = min(tile_size, height)
+
+    x_starts = get_tile_starts(width, tile_w, overlap)
+    y_starts = get_tile_starts(height, tile_h, overlap)
+
+    tiles = []
+    for y in y_starts:
+        for x in x_starts:
+            tile = image[y:y + tile_h, x:x + tile_w]
+            tiles.append((tile, x, y))
+
+    return tiles
+
+
+# =========================================================
+# 4. ROBOFLOW INFERENCE
+# =========================================================
+
+def infer_one_image(image):
+    """Send one image/crop to the existing Roboflow workflow."""
     payload = {
         "api_key": API_KEY,
         "inputs": {
             "image": {
                 "type": "base64",
-                "value": image_base64
+                "value": encode_image(image)
             }
         }
     }
@@ -100,11 +125,9 @@ def detect_bottles(image):
     response = requests.post(
         API_URL,
         json=payload,
-        timeout=(10, 60)
+        timeout=(15, 90)
     )
-
     response.raise_for_status()
-
     result = response.json()
 
     try:
@@ -112,52 +135,35 @@ def detect_bottles(image):
             result["outputs"][0]
             ["predictions"]["predictions"]
         )
-
     except (KeyError, IndexError, TypeError):
         raise ValueError(
-            "Unexpected Roboflow response format."
+            "Roboflow returned an unexpected response. "
+            "Check that the workflow output still contains "
+            "'predictions' -> 'predictions'."
         )
 
     height, width = image.shape[:2]
+    parsed = []
 
-    final_predictions = []
-
-    # Use the model's predictions directly.
-    # No additional NMS or tile merging.
-
-    for prediction in predictions:
-
-        confidence = float(
-            prediction.get("confidence", 0)
-        )
-
+    for item in predictions:
+        confidence = float(item.get("confidence", 0))
         if confidence < CONFIDENCE_THRESHOLD:
             continue
 
-        center_x = float(prediction["x"])
-        center_y = float(prediction["y"])
+        cx = float(item["x"])
+        cy = float(item["y"])
+        box_w = float(item["width"])
+        box_h = float(item["height"])
 
-        box_width = float(prediction["width"])
-        box_height = float(prediction["height"])
-
-        x1 = int(center_x - box_width / 2)
-        y1 = int(center_y - box_height / 2)
-
-        x2 = int(center_x + box_width / 2)
-        y2 = int(center_y + box_height / 2)
-
-        # Keep boxes inside the image.
-
-        x1 = max(0, min(x1, width - 1))
-        y1 = max(0, min(y1, height - 1))
-
-        x2 = max(0, min(x2, width - 1))
-        y2 = max(0, min(y2, height - 1))
+        x1 = max(0, min(int(round(cx - box_w / 2)), width - 1))
+        y1 = max(0, min(int(round(cy - box_h / 2)), height - 1))
+        x2 = max(0, min(int(round(cx + box_w / 2)), width - 1))
+        y2 = max(0, min(int(round(cy + box_h / 2)), height - 1))
 
         if x2 <= x1 or y2 <= y1:
             continue
 
-        final_predictions.append({
+        parsed.append({
             "x1": x1,
             "y1": y1,
             "x2": x2,
@@ -165,25 +171,133 @@ def detect_bottles(image):
             "confidence": confidence
         })
 
-    return final_predictions
+    return parsed
 
 
-# ==================================================
-# 5. DRAW BOUNDING BOXES
-# ==================================================
+# =========================================================
+# 5. DUPLICATE MERGING FOR OVERLAPPING TILES
+# =========================================================
 
-def draw_detections(image, predictions):
+def box_iou(a, b):
+    ix1 = max(a["x1"], b["x1"])
+    iy1 = max(a["y1"], b["y1"])
+    ix2 = min(a["x2"], b["x2"])
+    iy2 = min(a["y2"], b["y2"])
 
+    iw = max(0, ix2 - ix1)
+    ih = max(0, iy2 - iy1)
+    intersection = iw * ih
+
+    area_a = max(0, a["x2"] - a["x1"]) * max(0, a["y2"] - a["y1"])
+    area_b = max(0, b["x2"] - b["x1"]) * max(0, b["y2"] - b["y1"])
+    union = area_a + area_b - intersection
+
+    return intersection / union if union > 0 else 0.0
+
+
+def is_duplicate(a, b):
+    """
+    Conservative duplicate check.
+    A high overlap is required so adjacent, tightly packed bottles
+    are less likely to be mistakenly merged.
+    """
+    if box_iou(a, b) >= 0.60:
+        return True
+
+    ix1 = max(a["x1"], b["x1"])
+    iy1 = max(a["y1"], b["y1"])
+    ix2 = min(a["x2"], b["x2"])
+    iy2 = min(a["y2"], b["y2"])
+
+    intersection = max(0, ix2 - ix1) * max(0, iy2 - iy1)
+    area_a = max(1, (a["x2"] - a["x1"]) * (a["y2"] - a["y1"]))
+    area_b = max(1, (b["x2"] - b["x1"]) * (b["y2"] - b["y1"]))
+
+    smaller_area = min(area_a, area_b)
+    containment = intersection / smaller_area
+
+    # Only merge near-identical/contained boxes when their centers
+    # are also close. This is deliberately conservative.
+    if containment >= 0.88:
+        acx = (a["x1"] + a["x2"]) / 2
+        acy = (a["y1"] + a["y2"]) / 2
+        bcx = (b["x1"] + b["x2"]) / 2
+        bcy = (b["y1"] + b["y2"]) / 2
+
+        distance = ((acx - bcx) ** 2 + (acy - bcy) ** 2) ** 0.5
+        scale = max(
+            1.0,
+            min(
+                a["x2"] - a["x1"],
+                a["y2"] - a["y1"],
+                b["x2"] - b["x1"],
+                b["y2"] - b["y1"]
+            )
+        )
+        return distance <= 0.25 * scale
+
+    return False
+
+
+def remove_tile_duplicates(predictions):
+    """Keep the highest-confidence copy of detections repeated across tiles."""
+    ordered = sorted(
+        predictions,
+        key=lambda p: p["confidence"],
+        reverse=True
+    )
+
+    kept = []
+    for candidate in ordered:
+        if any(is_duplicate(candidate, existing) for existing in kept):
+            continue
+        kept.append(candidate)
+
+    return kept
+
+
+def detect_bottles_tiled(image):
+    """
+    Run the existing model over overlapping image crops,
+    map each crop's boxes back to the full image, then merge duplicates.
+    """
+    all_predictions = []
+    tiles = make_tiles(image)
+
+    for tile, offset_x, offset_y in tiles:
+        tile_predictions = infer_one_image(tile)
+
+        for prediction in tile_predictions:
+            all_predictions.append({
+                "x1": prediction["x1"] + offset_x,
+                "y1": prediction["y1"] + offset_y,
+                "x2": prediction["x2"] + offset_x,
+                "y2": prediction["y2"] + offset_y,
+                "confidence": prediction["confidence"]
+            })
+
+    height, width = image.shape[:2]
+    for prediction in all_predictions:
+        prediction["x1"] = max(0, min(prediction["x1"], width - 1))
+        prediction["y1"] = max(0, min(prediction["y1"], height - 1))
+        prediction["x2"] = max(0, min(prediction["x2"], width - 1))
+        prediction["y2"] = max(0, min(prediction["y2"], height - 1))
+
+    return remove_tile_duplicates(all_predictions), len(tiles)
+
+
+# =========================================================
+# 6. DRAW RESULTS
+# =========================================================
+
+def draw_detections(image, predictions, title="Total Bottles"):
     output = image.copy()
 
     for prediction in predictions:
-
         x1 = prediction["x1"]
         y1 = prediction["y1"]
-
         x2 = prediction["x2"]
         y2 = prediction["y2"]
-
         confidence = prediction["confidence"]
 
         cv2.rectangle(
@@ -191,7 +305,7 @@ def draw_detections(image, predictions):
             (x1, y1),
             (x2, y2),
             (0, 220, 100),
-            1
+            2
         )
 
         cv2.putText(
@@ -201,134 +315,112 @@ def draw_detections(image, predictions):
             cv2.FONT_HERSHEY_SIMPLEX,
             0.4,
             (0, 220, 100),
-            1
+            1,
+            cv2.LINE_AA
         )
 
     total = len(predictions)
+    label = f"{title}: {total}"
 
-    cv2.rectangle(
-        output,
-        (10, 10),
-        (270, 58),
-        (20, 35, 25),
-        -1
-    )
-
+    cv2.rectangle(output, (10, 10), (330, 58), (20, 35, 25), -1)
     cv2.putText(
         output,
-        f"Total Bottles: {total}",
+        label,
         (20, 42),
         cv2.FONT_HERSHEY_SIMPLEX,
-        0.85,
+        0.8,
         (255, 255, 255),
-        2
+        2,
+        cv2.LINE_AA
     )
 
     return output
 
 
-# ==================================================
-# 6. LIVE CAMERA PROCESSOR
-# ==================================================
+# =========================================================
+# 7. LIVE CAMERA PROCESSOR
+# =========================================================
 
 class SmartCountProcessor(VideoProcessorBase):
-
     def __init__(self):
-
         self.lock = threading.Lock()
+        self.stop_event = threading.Event()
 
         self.latest_frame = None
-
         self.predictions = []
-
-        self.status = "Waiting for camera"
-
+        self.status = "Waiting for camera frames"
         self.error_message = ""
+        self.last_inference_time = 0.0
+        self.last_frame_shape = None
 
-        self.last_inference_time = 0
-
-        self.running = True
-
-        # Run Roboflow requests separately from video frames.
         self.worker = threading.Thread(
             target=self.inference_worker,
             daemon=True
         )
-
         self.worker.start()
 
     def inference_worker(self):
+        session = requests.Session()
 
-        while self.running:
+        while not self.stop_event.is_set():
+            now = time.time()
 
-            current_time = time.time()
-
-            if (
-                current_time - self.last_inference_time
-                >= LIVE_INTERVAL
-            ):
-
+            if now - self.last_inference_time >= LIVE_INTERVAL:
                 with self.lock:
+                    frame = (
+                        self.latest_frame.copy()
+                        if self.latest_frame is not None
+                        else None
+                    )
 
-                    if self.latest_frame is None:
-                        frame_to_process = None
-                    else:
-                        frame_to_process = (
-                            self.latest_frame.copy()
-                        )
-
-                if frame_to_process is not None:
-
-                    self.last_inference_time = current_time
+                if frame is not None:
+                    self.last_inference_time = now
 
                     try:
+                        # Keep live requests lighter and faster.
+                        h, w = frame.shape[:2]
+                        if w > LIVE_MAX_WIDTH:
+                            new_h = int(h * LIVE_MAX_WIDTH / w)
+                            frame = cv2.resize(
+                                frame,
+                                (LIVE_MAX_WIDTH, new_h),
+                                interpolation=cv2.INTER_AREA
+                            )
 
-                        new_predictions = detect_bottles(
-                            frame_to_process
-                        )
+                        predictions = infer_one_image(frame)
 
                         with self.lock:
-
-                            self.predictions = new_predictions
-
-                            self.status = "Detection active"
-
+                            self.predictions = predictions
+                            self.status = "Live detection active"
                             self.error_message = ""
 
-                    except Exception as error:
-
+                    except Exception as exc:
                         with self.lock:
+                            self.status = "Inference error"
+                            self.error_message = str(exc)[:140]
 
-                            self.status = "Detection error"
-
-                            self.error_message = str(error)
-
-            time.sleep(0.1)
+            self.stop_event.wait(0.1)
 
     def recv(self, frame):
-
-        image = frame.to_ndarray(
-            format="bgr24"
-        )
+        image = frame.to_ndarray(format="bgr24")
 
         with self.lock:
-
             self.latest_frame = image.copy()
-
-            predictions = list(
-                self.predictions
-            )
-
+            predictions = list(self.predictions)
             status = self.status
-
             error_message = self.error_message
+
+        # If the camera frame dimensions changed, old coordinates
+        # may no longer line up. Hide old boxes until new inference arrives.
+        if self.last_frame_shape != image.shape[:2]:
+            self.last_frame_shape = image.shape[:2]
+            predictions = []
 
         output = draw_detections(
             image,
-            predictions
+            predictions,
+            title="Live Bottles"
         )
-
-        # Show camera and inference status.
 
         cv2.putText(
             output,
@@ -337,36 +429,31 @@ class SmartCountProcessor(VideoProcessorBase):
             cv2.FONT_HERSHEY_SIMPLEX,
             0.6,
             (0, 200, 255),
-            2
+            2,
+            cv2.LINE_AA
         )
 
         if error_message:
-
-            short_error = error_message[:90]
-
             cv2.putText(
                 output,
-                short_error,
+                error_message[:100],
                 (15, 115),
                 cv2.FONT_HERSHEY_SIMPLEX,
                 0.4,
                 (0, 0, 255),
-                1
+                1,
+                cv2.LINE_AA
             )
 
-        return av.VideoFrame.from_ndarray(
-            output,
-            format="bgr24"
-        )
+        return av.VideoFrame.from_ndarray(output, format="bgr24")
 
     def on_ended(self):
+        self.stop_event.set()
 
-        self.running = False
 
-
-# ==================================================
-# 7. TABS
-# ==================================================
+# =========================================================
+# 8. TABS
+# =========================================================
 
 upload_tab, camera_tab = st.tabs([
     "📁 Upload Image",
@@ -374,12 +461,11 @@ upload_tab, camera_tab = st.tabs([
 ])
 
 
-# ==================================================
-# 8. IMAGE UPLOAD
-# ==================================================
+# =========================================================
+# 9. IMAGE UPLOAD AND TILED COUNTING
+# =========================================================
 
 with upload_tab:
-
     st.subheader("Upload Inventory Image")
 
     uploaded_file = st.file_uploader(
@@ -389,30 +475,21 @@ with upload_tab:
     )
 
     if uploaded_file is not None:
-
-        file_bytes = np.frombuffer(
-            uploaded_file.getvalue(),
-            np.uint8
-        )
-
-        image = cv2.imdecode(
-            file_bytes,
-            cv2.IMREAD_COLOR
-        )
+        file_bytes = np.frombuffer(uploaded_file.getvalue(), np.uint8)
+        image = cv2.imdecode(file_bytes, cv2.IMREAD_COLOR)
 
         if image is None:
-
             st.error("Unable to read this image.")
-
         else:
-
             st.image(
-                cv2.cvtColor(
-                    image,
-                    cv2.COLOR_BGR2RGB
-                ),
+                cv2.cvtColor(image, cv2.COLOR_BGR2RGB),
                 caption="Original Image",
                 use_container_width=True
+            )
+
+            st.caption(
+                "Dense-image mode: the image is split into overlapping "
+                "sections before detections are combined."
             )
 
             if st.button(
@@ -420,55 +497,43 @@ with upload_tab:
                 type="primary",
                 use_container_width=True
             ):
+                try:
+                    with st.spinner(
+                        "Scanning overlapping image sections. "
+                        "This may take a little longer..."
+                    ):
+                        predictions, tile_count = detect_bottles_tiled(image)
 
-                with st.spinner(
-                    "SmartCount AI is detecting bottles..."
-                ):
+                    result_image = draw_detections(image, predictions)
+                    total = len(predictions)
 
-                    try:
+                    st.success("Detection completed!")
+                    st.metric("Total Bottles Detected", total)
+                    st.caption(
+                        f"Processed {tile_count} overlapping image section(s). "
+                        "Compare the boxes with the actual bottles; tiled "
+                        "detection can still miss or duplicate objects."
+                    )
+                    st.image(
+                        cv2.cvtColor(result_image, cv2.COLOR_BGR2RGB),
+                        caption="SmartCount AI – Tiled Detection Result",
+                        use_container_width=True
+                    )
 
-                        predictions = detect_bottles(
-                            image
-                        )
-
-                        result_image = draw_detections(
-                            image,
-                            predictions
-                        )
-
-                        total = len(predictions)
-
-                        st.success(
-                            "Detection completed!"
-                        )
-
-                        st.metric(
-                            "Total Bottles Detected",
-                            total
-                        )
-
-                        st.image(
-                            cv2.cvtColor(
-                                result_image,
-                                cv2.COLOR_BGR2RGB
-                            ),
-                            caption="SmartCount AI Result",
-                            use_container_width=True
-                        )
-
-                    except Exception as error:
-
-                        st.error(
-                            f"Detection failed: {error}"
-                        )
+                except requests.exceptions.HTTPError as exc:
+                    details = ""
+                    if exc.response is not None:
+                        details = exc.response.text[:500]
+                    st.error(f"Roboflow HTTP error: {exc}\n{details}")
+                except Exception as exc:
+                    st.error(f"Detection failed: {exc}")
 
 
-# ==================================================
-# 9. LIVE CAMERA
-# ==================================================
+# =========================================================
+# 10. LIVE CAMERA
+# =========================================================
 
 with camera_tab:
-
     st.subheader("Live Bottle Counting")
 
     camera_choice = st.radio(
@@ -485,44 +550,49 @@ with camera_tab:
     )
 
     st.info(
-        "Tap START to begin live counting. "
-        "Allow camera permission when requested."
+        "Tap START, allow Chrome camera permission, and keep this tab open. "
+        "Live counting checks a frame about every 3 seconds."
     )
 
-    webrtc_streamer(
-        key=f"smartcount-{facing_mode}",
-
+    webrtc_ctx = webrtc_streamer(
+        key=f"smartcount-live-{facing_mode}",
         video_processor_factory=SmartCountProcessor,
-
         media_stream_constraints={
             "video": {
-                "facingMode": {
-                    "ideal": facing_mode
-                }
+                "facingMode": {"ideal": facing_mode},
+                "width": {"ideal": 1280},
+                "height": {"ideal": 720}
             },
             "audio": False
         },
-
         rtc_configuration={
             "iceServers": [
-                {
-                    "urls": [
-                        "stun:stun.l.google.com:19302"
-                    ]
-                }
+                {"urls": ["stun:stun.l.google.com:19302"]}
             ]
         },
-
-        async_processing=True
+        async_processing=True,
+        video_html_attrs={
+            "autoPlay": True,
+            "controls": False,
+            "playsInline": True
+        }
     )
 
+    if webrtc_ctx.state.playing:
+        st.success("Camera stream connected. Waiting for bottle detections...")
+    else:
+        st.warning(
+            "Camera is not connected yet. If START does not connect: "
+            "open the deployed HTTPS site in Chrome, allow Camera permission "
+            "for the site, close other apps using the camera, then refresh "
+            "and try again. Some mobile/Wi-Fi networks block WebRTC media "
+            "connections; a TURN relay may be required for those networks."
+        )
 
-# ==================================================
-# 10. FOOTER
-# ==================================================
+
+# =========================================================
+# 11. FOOTER
+# =========================================================
 
 st.divider()
-
-st.caption(
-    "SmartCount AI | Full Bottle Detection System"
-)
+st.caption("SmartCount AI | Full Bottle Detection System")
